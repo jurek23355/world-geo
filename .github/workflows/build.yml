@@ -52,7 +52,6 @@ jobs:
               sdk: flutter
             sqflite: ^2.3.3
             path: ^1.9.0
-            intl: any
 
           flutter:
             uses-material-design: true
@@ -87,6 +86,7 @@ jobs:
               "South America": "Südamerika",
               "Oceania": "Ozeanien",
               "Antarctica": "Antarktis",
+              "Antarctic": "Antarktis",
           }
 
           def get_json_with_retry(url, params=None, timeout=45, retries=3):
@@ -102,24 +102,60 @@ jobs:
               raise last_err
 
           def fetch_rest_countries():
-              print("Lade Länderdaten...")
-              u1 = "https://restcountries.com/v3.1/all?fields=cca3,cca2,name,translations,capital,continents,subregion,independent,population,area"
-              u2 = "https://restcountries.com/v3.1/all?fields=cca3,languages,currencies,flags,coatOfArms,latlng"
-              r1 = {c["cca3"]: c for c in get_json_with_retry(u1)}
-              r2 = {c["cca3"]: c for c in get_json_with_retry(u2)}
-              merged = []
-              for code, data in r1.items():
-                  data.update(r2.get(code, {}))
-                  merged.append(data)
-              return merged
+              print("Lade Länderdaten von REST Countries (aufgeteilt in kleine Blöcke)...")
+              urls = [
+                  "https://restcountries.com/v3.1/all?fields=cca3,cca2,name,translations,capital,continents",
+                  "https://restcountries.com/v3.1/all?fields=cca3,subregion,independent,population,area,latlng",
+                  "https://restcountries.com/v3.1/all?fields=cca3,languages,currencies,flags,coatOfArms",
+              ]
+              merged = {}
+              for u in urls:
+                  data = get_json_with_retry(u, timeout=40, retries=2)
+                  if not isinstance(data, list) or len(data) < 50:
+                      raise ValueError(f"Unerwartete API-Antwort ({type(data).__name__}): {str(data)[:200]}")
+                  for item in data:
+                      if not isinstance(item, dict) or not item.get("cca3"):
+                          continue
+                      code = item["cca3"]
+                      merged.setdefault(code, {}).update(item)
+              return list(merged.values())
+
+          def fetch_mledoze_fallback():
+              print("Nutze GitHub-Fallback (mledoze/countries)...")
+              url = "https://raw.githubusercontent.com/mledoze/countries/master/countries.json"
+              data = get_json_with_retry(url, timeout=60, retries=3)
+              if not isinstance(data, list):
+                  raise ValueError("mledoze/countries lieferte keine Liste")
+              out = []
+              for c in data:
+                  if not isinstance(c, dict) or not c.get("cca3"):
+                      continue
+                  region = c.get("region", "")
+                  subregion = c.get("subregion", "")
+                  if region == "Americas":
+                      cont = "South America" if "South America" in subregion else "North America"
+                  else:
+                      cont = region or "Other"
+                  c["continents"] = [cont]
+                  out.append(c)
+              return out
+
+          def fetch_countries():
+              try:
+                  return fetch_rest_countries()
+              except Exception as e:
+                  print(f"REST Countries nicht nutzbar ({e}) -> wechsle auf Fallback.")
+                  return fetch_mledoze_fallback()
 
           def fetch_wikidata_de_extras():
-              print("Lade deutsche Hauptstädte & Religionen...")
+              print("Lade deutsche Hauptstädte, Einwohner & Religionen von Wikidata...")
               query = (
                   'SELECT ?iso3 (SAMPLE(?capLabel) AS ?capital_de) '
+                  '(MAX(?pop) AS ?population) '
                   '(GROUP_CONCAT(DISTINCT ?relLabel; separator=", ") AS ?religions) WHERE { '
                   '?country wdt:P298 ?iso3 . '
                   'OPTIONAL { ?country wdt:P36 ?cap . ?cap rdfs:label ?capLabel . FILTER(LANG(?capLabel) = "de") } '
+                  'OPTIONAL { ?country wdt:P1082 ?pop . } '
                   'OPTIONAL { ?country wdt:P140 ?rel . ?rel rdfs:label ?relLabel . FILTER(LANG(?relLabel) = "de") } '
                   '} GROUP BY ?iso3'
               )
@@ -127,14 +163,21 @@ jobs:
                   data = get_json_with_retry(
                       "https://query.wikidata.org/sparql",
                       params={"query": query, "format": "json"},
-                      timeout=35,
+                      timeout=40,
                       retries=2,
                   )
                   out = {}
-                  for row in data["results"]["bindings"]:
+                  for row in data.get("results", {}).get("bindings", []):
                       iso3 = row["iso3"]["value"]
+                      pop_val = 0
+                      if "population" in row:
+                          try:
+                              pop_val = int(float(row["population"]["value"]))
+                          except Exception:
+                              pop_val = 0
                       out[iso3] = {
                           "capital_de": row.get("capital_de", {}).get("value"),
+                          "population": pop_val,
                           "religions_de": row.get("religions", {}).get("value", ""),
                       }
                   return out
@@ -145,14 +188,14 @@ jobs:
           def fetch_natural_earth_polygons():
               print("Lade Natural Earth GeoJSON...")
               url = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_admin_0_countries.geojson"
-              geo = get_json_with_retry(url, timeout=60)
+              geo = get_json_with_retry(url, timeout=60, retries=3)
               polys = {}
-              for feat in geo["features"]:
-                  props = feat["properties"]
+              for feat in geo.get("features", []):
+                  props = feat.get("properties") or {}
                   iso3 = props.get("ISO_A3")
                   if not iso3 or iso3 == "-99":
                       iso3 = props.get("ADM0_A3")
-                  geom = feat["geometry"]
+                  geom = feat.get("geometry")
                   if not geom or not iso3:
                       continue
                   def round_ring(ring):
@@ -166,10 +209,8 @@ jobs:
                   polys[iso3] = cleaned
               return polys
 
-          def calc_difficulty(c):
-              pop = c.get("population", 0)
-              area = c.get("area", 0)
-              if not c.get("independent", False):
+          def calc_difficulty(pop, area, independent):
+              if not independent:
                   return 4
               if pop >= 35_000_000 or area >= 1_500_000:
                   return 1
@@ -180,34 +221,43 @@ jobs:
               return 4
 
           def download_png(args):
-              url, dest = args
-              if not url or os.path.exists(dest):
+              urls, dest = args
+              if os.path.exists(dest):
                   return
-              try:
-                  r = requests.get(url, headers=HEADERS, timeout=20)
-                  if r.status_code != 200 or len(r.content) < 100:
-                      return
-                  if not r.content.startswith(b"\x89PNG"):
-                      return
-                  with open(dest, "wb") as f:
-                      f.write(r.content)
-              except Exception:
-                  pass
+              for url in urls:
+                  if not url:
+                      continue
+                  try:
+                      r = requests.get(url, headers=HEADERS, timeout=20)
+                      if r.status_code == 200 and len(r.content) >= 100 and r.content.startswith(b"\x89PNG"):
+                          with open(dest, "wb") as f:
+                              f.write(r.content)
+                          return
+                  except Exception:
+                      pass
 
           def main():
-              countries = fetch_rest_countries()
+              countries = fetch_countries()
               wiki = fetch_wikidata_de_extras()
               polys = fetch_natural_earth_polygons()
 
               downloads = []
               for c in countries:
-                  code = c["cca3"].lower()
-                  flag_png = c.get("flags", {}).get("png")
-                  coat_png = c.get("coatOfArms", {}).get("png")
-                  if flag_png:
-                      downloads.append((flag_png, os.path.join(FLAGS_DIR, f"{code}.png")))
-                  if coat_png:
-                      downloads.append((coat_png, os.path.join(COATS_DIR, f"{code}.png")))
+                  code3 = c["cca3"].lower()
+                  code2 = (c.get("cca2") or "").lower()
+                  flag_urls = []
+                  if isinstance(c.get("flags"), dict) and c["flags"].get("png"):
+                      flag_urls.append(c["flags"]["png"])
+                  if code2:
+                      flag_urls.append(f"https://flagcdn.com/w320/{code2}.png")
+                  if flag_urls:
+                      downloads.append((flag_urls, os.path.join(FLAGS_DIR, f"{code3}.png")))
+
+                  coat_urls = []
+                  if isinstance(c.get("coatOfArms"), dict) and c["coatOfArms"].get("png"):
+                      coat_urls.append(c["coatOfArms"]["png"])
+                  if coat_urls:
+                      downloads.append((coat_urls, os.path.join(COATS_DIR, f"{code3}.png")))
 
               print(f"Lade {len(downloads)} Flaggen & Wappen (PNG)...")
               with ThreadPoolExecutor(max_workers=12) as pool:
@@ -243,17 +293,37 @@ jobs:
               for c in countries:
                   iso3 = c["cca3"]
                   code = iso3.lower()
-                  name_de = c.get("translations", {}).get("deu", {}).get("common") or c["name"]["common"]
-                  cap_en = (c.get("capital") or [""])[0]
-                  cap_de = (wiki.get(iso3, {}).get("capital_de") or cap_en).strip()
-                  cont_en = (c.get("continents") or ["Other"])[0]
+                  name_de = (
+                      (c.get("translations") or {}).get("deu", {}).get("common")
+                      or (c.get("name") or {}).get("common")
+                      or iso3
+                  )
+                  cap_raw = c.get("capital")
+                  cap_en = cap_raw[0] if isinstance(cap_raw, list) and cap_raw else (cap_raw if isinstance(cap_raw, str) else "")
+                  cap_de = (wiki.get(iso3, {}).get("capital_de") or cap_en or "").strip()
+
+                  conts = c.get("continents") or ["Other"]
+                  cont_en = conts[0] if isinstance(conts, list) and conts else "Other"
                   cont_de = CONTINENT_DE.get(cont_en, cont_en)
-                  langs = list((c.get("languages") or {}).values())
-                  currs = [
-                      f"{v.get('name', k)} ({v.get('symbol', '')})".strip()
-                      for k, v in (c.get("currencies") or {}).items()
-                  ]
-                  latlng = c.get("latlng") or [0.0, 0.0]
+
+                  langs_raw = c.get("languages") or {}
+                  langs = list(langs_raw.values()) if isinstance(langs_raw, dict) else []
+
+                  currs_raw = c.get("currencies") or {}
+                  currs = []
+                  if isinstance(currs_raw, dict):
+                      for k, v in currs_raw.items():
+                          if isinstance(v, dict):
+                              sym = v.get("symbol") or ""
+                              cname = v.get("name") or k
+                              currs.append(f"{cname} ({sym})".strip() if sym else cname)
+                          else:
+                              currs.append(str(k))
+
+                  latlng = c.get("latlng") if isinstance(c.get("latlng"), list) and len(c.get("latlng")) >= 2 else [0.0, 0.0]
+                  pop = int(c.get("population") or wiki.get(iso3, {}).get("population") or 0)
+                  area = float(c.get("area") or 0.0)
+                  indep = bool(c.get("independent", False))
 
                   flag_file = f"assets/flags/{code}.png" if os.path.exists(os.path.join(FLAGS_DIR, f"{code}.png")) else None
                   coat_file = f"assets/coats/{code}.png" if os.path.exists(os.path.join(COATS_DIR, f"{code}.png")) else None
@@ -268,10 +338,10 @@ jobs:
                           cap_de if cap_de else None,
                           cont_de,
                           c.get("subregion", ""),
-                          1 if c.get("independent") else 0,
-                          calc_difficulty(c),
-                          int(c.get("population", 0)),
-                          float(c.get("area", 0.0)),
+                          1 if indep else 0,
+                          calc_difficulty(pop, area, indep),
+                          pop,
+                          area,
                           json.dumps(langs, ensure_ascii=False),
                           json.dumps(currs, ensure_ascii=False),
                           wiki.get(iso3, {}).get("religions_de", ""),
@@ -294,6 +364,18 @@ jobs:
 
           cat << 'EOF' > lib/models.dart
           import 'dart:convert';
+
+          String formatDeInt(int n) {
+            final neg = n < 0;
+            final s = n.abs().toString();
+            final buf = StringBuffer();
+            if (neg) buf.write('-');
+            for (int i = 0; i < s.length; i++) {
+              if (i > 0 && (s.length - i) % 3 == 0) buf.write('.');
+              buf.write(s[i]);
+            }
+            return buf.toString();
+          }
 
           enum QuizCategory {
             flag('Flaggen'),
@@ -557,13 +639,11 @@ jobs:
 
           cat << 'EOF' > lib/quiz_engine.dart
           import 'dart:math';
-          import 'package:intl/intl.dart';
           import 'models.dart';
 
           class QuizEngine {
             final List<Region> allRegions;
             final Random _rng = Random();
-            final _numFmt = NumberFormat.decimalPattern('de_DE');
 
             QuizEngine(this.allRegions);
 
@@ -754,8 +834,8 @@ jobs:
 
             String _formatRounded(int n) {
               if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1).replaceAll('.', ',')} Mio.';
-              if (n >= 10000) return _numFmt.format((n / 1000).round() * 1000);
-              return _numFmt.format(n);
+              if (n >= 10000) return formatDeInt((n / 1000).round() * 1000);
+              return formatDeInt(n);
             }
 
             QuizQuestion _assembleMc(
@@ -987,7 +1067,6 @@ jobs:
 
           cat << 'EOF' > lib/main.dart
           import 'package:flutter/material.dart';
-          import 'package:intl/intl.dart';
           import 'db_helper.dart';
           import 'map_widget.dart';
           import 'models.dart';
@@ -1344,9 +1423,23 @@ jobs:
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
                                 if (q.category == QuizCategory.flag && q.target.flagAsset != null)
-                                  SizedBox(height: 150, child: Image.asset(q.target.flagAsset!, fit: BoxFit.contain)),
+                                  SizedBox(
+                                    height: 150,
+                                    child: Image.asset(
+                                      q.target.flagAsset!,
+                                      fit: BoxFit.contain,
+                                      errorBuilder: (_, __, ___) => const Icon(Icons.flag, size: 64),
+                                    ),
+                                  ),
                                 if (q.category == QuizCategory.coatOfArms && q.target.coatAsset != null)
-                                  SizedBox(height: 150, child: Image.asset(q.target.coatAsset!, fit: BoxFit.contain)),
+                                  SizedBox(
+                                    height: 150,
+                                    child: Image.asset(
+                                      q.target.coatAsset!,
+                                      fit: BoxFit.contain,
+                                      errorBuilder: (_, __, ___) => const Icon(Icons.shield, size: 64),
+                                    ),
+                                  ),
                                 if (q.category == QuizCategory.outline)
                                   CountryOutlineWidget(region: q.target),
                                 const SizedBox(height: 20),
@@ -1396,7 +1489,6 @@ jobs:
 
           class _EncyclopediaTabState extends State<EncyclopediaTab> {
             String _query = '';
-            final _numFmt = NumberFormat.decimalPattern('de_DE');
 
             @override
             Widget build(BuildContext context) {
@@ -1429,7 +1521,15 @@ jobs:
                           final r = filtered[i];
                           return ListTile(
                             leading: r.flagAsset != null
-                                ? SizedBox(width: 44, height: 30, child: Image.asset(r.flagAsset!, fit: BoxFit.contain))
+                                ? SizedBox(
+                                    width: 44,
+                                    height: 30,
+                                    child: Image.asset(
+                                      r.flagAsset!,
+                                      fit: BoxFit.contain,
+                                      errorBuilder: (_, __, ___) => const Icon(Icons.flag),
+                                    ),
+                                  )
                                 : const Icon(Icons.flag),
                             title: Text(r.nameDe),
                             subtitle: Text('${r.capitalDe ?? "–"} • ${r.continentDe}'),
@@ -1449,16 +1549,32 @@ jobs:
                                         mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                                         children: [
                                           if (r.flagAsset != null)
-                                            SizedBox(height: 80, width: 120, child: Image.asset(r.flagAsset!, fit: BoxFit.contain)),
+                                            SizedBox(
+                                              height: 80,
+                                              width: 120,
+                                              child: Image.asset(
+                                                r.flagAsset!,
+                                                fit: BoxFit.contain,
+                                                errorBuilder: (_, __, ___) => const Icon(Icons.flag, size: 48),
+                                              ),
+                                            ),
                                           if (r.coatAsset != null)
-                                            SizedBox(height: 80, width: 80, child: Image.asset(r.coatAsset!, fit: BoxFit.contain)),
+                                            SizedBox(
+                                              height: 80,
+                                              width: 80,
+                                              child: Image.asset(
+                                                r.coatAsset!,
+                                                fit: BoxFit.contain,
+                                                errorBuilder: (_, __, ___) => const Icon(Icons.shield, size: 48),
+                                              ),
+                                            ),
                                         ],
                                       ),
                                       const SizedBox(height: 16),
                                       Text('Hauptstadt: ${r.capitalDe ?? "Keine"}'),
                                       Text('Kontinent: ${r.continentDe}'),
-                                      Text('Einwohner: ${_numFmt.format(r.population)}'),
-                                      Text('Fläche: ${_numFmt.format(r.areaKm2.round())} km²'),
+                                      Text('Einwohner: ${formatDeInt(r.population)}'),
+                                      Text('Fläche: ${formatDeInt(r.areaKm2.round())} km²'),
                                       Text('Sprachen: ${r.languages.join(", ")}'),
                                       Text('Währung: ${r.currencies.join(", ")}'),
                                       if (r.religionsDe.isNotEmpty) Text('Religionen: ${r.religionsDe}'),
