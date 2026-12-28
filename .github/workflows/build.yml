@@ -33,16 +33,16 @@ jobs:
           flutter create --platforms=android --org de.privat.worldgeo --project-name world_geo_clone .
           rm -rf test
           sed -i 's/android:label="[^"]*"/android:label="World Geography"/' android/app/src/main/AndroidManifest.xml
-          mkdir -p tools lib assets/flags assets/coats
-          touch assets/flags/.keep assets/coats/.keep
+          mkdir -p tools lib assets/flags assets/coats assets/custom/sounds assets/fonts
+          touch assets/flags/.keep assets/coats/.keep assets/custom/.keep assets/custom/sounds/.keep
 
-      - name: Projektdateien schreiben
+      - name: Projektdateien schreiben (v2.0 Modern Atlas)
         run: |
           cat << 'EOF' > pubspec.yaml
           name: world_geo_clone
-          description: Offline World Geography Quiz App
+          description: Offline World Geography Quiz App - Modern Atlas Edition
           publish_to: 'none'
-          version: 1.0.0+1
+          version: 2.0.0+2
 
           environment:
             sdk: '>=3.3.0 <4.0.0'
@@ -52,6 +52,7 @@ jobs:
               sdk: flutter
             sqflite: ^2.3.3
             path: ^1.9.0
+            audioplayers: ^6.0.0
 
           flutter:
             uses-material-design: true
@@ -59,6 +60,271 @@ jobs:
               - assets/world_geo.db
               - assets/flags/
               - assets/coats/
+              - assets/custom/
+              - assets/custom/sounds/
+          EOF
+
+          cat << 'EOF' > tools/prepare_custom_assets.py
+          import math
+          import os
+          import shutil
+          import struct
+          import wave
+          import requests
+          from PIL import Image, ImageDraw
+
+          CUSTOM_DIR = os.path.join("assets", "custom")
+          SOUNDS_DIR = os.path.join(CUSTOM_DIR, "sounds")
+          FONTS_DIR = os.path.join("assets", "fonts")
+          RES_DIR = os.path.join("android", "app", "src", "main", "res")
+
+          os.makedirs(CUSTOM_DIR, exist_ok=True)
+          os.makedirs(SOUNDS_DIR, exist_ok=True)
+          os.makedirs(FONTS_DIR, exist_ok=True)
+
+          IMG_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+          IGNORE_DIRS = {".git", ".github", "android", "build", "ios", "lib", "tools", "flags", "coats"}
+
+          def find_uploaded_files(extensions):
+              found = []
+              for root, dirs, files in os.walk("."):
+                  dirs[:] = [d for d in dirs if d not in IGNORE_DIRS]
+                  for f in files:
+                      if f.lower().endswith(extensions):
+                          p = os.path.normpath(os.path.join(root, f))
+                          prio = 0 if p.startswith(CUSTOM_DIR) else 1
+                          found.append((prio, p))
+              found.sort(key=lambda x: (x[0], x[1]))
+              return [p for _, p in found]
+
+          def pick_image(candidates, keywords, ratio_range, used):
+              for p in candidates:
+                  if p in used:
+                      continue
+                  name = os.path.basename(p).lower()
+                  if any(k in name for k in keywords):
+                      used.add(p)
+                      return p
+              lo, hi = ratio_range
+              for p in candidates:
+                  if p in used:
+                      continue
+                  try:
+                      with Image.open(p) as im:
+                          w, h = im.size
+                          if h > 0 and lo <= (w / h) <= hi:
+                              used.add(p)
+                              return p
+                  except Exception:
+                      pass
+              return None
+
+          def ensure_png(src_path, dest_path, max_dim=None):
+              with Image.open(src_path) as raw:
+                  im = raw.convert("RGBA")
+                  im.load()
+              if max_dim and max(im.size) > max_dim:
+                  im.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+              im.save(dest_path, "PNG", optimize=True)
+
+          def generate_fallback_icon(dest_path):
+              im = Image.new("RGBA", (512, 512), (11, 22, 34, 255))
+              d = ImageDraw.Draw(im)
+              d.ellipse([76, 76, 436, 436], fill=(19, 34, 52, 255), outline=(46, 204, 113, 255), width=14)
+              d.ellipse([156, 76, 356, 436], outline=(46, 204, 113, 180), width=8)
+              d.line([76, 256, 436, 256], fill=(46, 204, 113, 180), width=8)
+              d.polygon([(256, 110), (282, 228), (256, 256), (230, 228)], fill=(245, 176, 65, 255))
+              im.save(dest_path, "PNG")
+
+          def generate_fallback_banner(dest_path):
+              im = Image.new("RGBA", (1280, 720), (11, 22, 34, 255))
+              d = ImageDraw.Draw(im)
+              for x in range(0, 1280, 64):
+                  d.line([(x, 0), (x, 720)], fill=(26, 51, 77, 80), width=1)
+              for y in range(0, 720, 64):
+                  d.line([(0, y), (1280, y)], fill=(26, 51, 77, 80), width=1)
+              d.ellipse([720, 90, 1200, 570], outline=(46, 204, 113, 120), width=6)
+              im.save(dest_path, "PNG")
+
+          def generate_fallback_bg(dest_path):
+              im = Image.new("RGBA", (720, 1280), (11, 22, 34, 255))
+              d = ImageDraw.Draw(im)
+              for x in range(0, 720, 90):
+                  d.line([(x, 0), (x, 1280)], fill=(26, 51, 77, 70), width=1)
+              for y in range(0, 1280, 90):
+                  d.line([(0, y), (720, y)], fill=(26, 51, 77, 70), width=1)
+              im.save(dest_path, "PNG")
+
+          def install_android_icon(icon_path):
+              anydpi = os.path.join(RES_DIR, "mipmap-anydpi-v26")
+              if os.path.isdir(anydpi):
+                  shutil.rmtree(anydpi)
+              sizes = {
+                  "mipmap-mdpi": 48,
+                  "mipmap-hdpi": 72,
+                  "mipmap-xhdpi": 96,
+                  "mipmap-xxhdpi": 144,
+                  "mipmap-xxxhdpi": 192,
+              }
+              with Image.open(icon_path) as base:
+                  base = base.convert("RGBA")
+                  w, h = base.size
+                  m = min(w, h)
+                  left = (w - m) // 2
+                  top = (h - m) // 2
+                  sq = base.crop((left, top, left + m, top + m))
+                  for folder, px in sizes.items():
+                      out_dir = os.path.join(RES_DIR, folder)
+                      os.makedirs(out_dir, exist_ok=True)
+                      resized = sq.resize((px, px), Image.Resampling.LANCZOS)
+                      resized.save(os.path.join(out_dir, "ic_launcher.png"), "PNG")
+              print(f"Android App-Icon aus {icon_path} in alle Aufloesungen installiert.")
+
+          def configure_dark_splash():
+              colors_xml = os.path.join(RES_DIR, "values", "colors.xml")
+              os.makedirs(os.path.dirname(colors_xml), exist_ok=True)
+              with open(colors_xml, "w", encoding="utf-8") as f:
+                  f.write('<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="launch_bg">#0B1622</color>\n</resources>\n')
+              for sub in ("drawable", "drawable-v21"):
+                  lb = os.path.join(RES_DIR, sub, "launch_background.xml")
+                  if os.path.exists(lb):
+                      with open(lb, "w", encoding="utf-8") as f:
+                          f.write(
+                              '<?xml version="1.0" encoding="utf-8"?>\n'
+                              '<layer-list xmlns:android="http://schemas.android.com/apk/res/android">\n'
+                              '    <item android:drawable="@color/launch_bg" />\n'
+                              '</layer-list>\n'
+                          )
+
+          def ensure_sounds():
+              uploaded_wavs = find_uploaded_files((".wav",))
+              by_name = {os.path.basename(p).lower(): p for p in uploaded_wavs}
+              for name in ("click.wav", "correct.wav", "wrong.wav", "complete.wav"):
+                  dest = os.path.join(SOUNDS_DIR, name)
+                  if name in by_name and os.path.abspath(by_name[name]) != os.path.abspath(dest):
+                      shutil.copy2(by_name[name], dest)
+
+              SR = 44100
+              def save_wav(path, samples):
+                  with wave.open(path, "w") as wf:
+                      wf.setnchannels(1)
+                      wf.setsampwidth(2)
+                      wf.setframerate(SR)
+                      raw = bytearray()
+                      for s in samples:
+                          val = max(-1.0, min(1.0, s))
+                          raw.extend(struct.pack("<h", int(val * 32767)))
+                      wf.writeframes(bytes(raw))
+
+              def tone(freq, duration, start_amp=0.4, decay=8.0, attack=0.008, harmonic=0.15):
+                  out = []
+                  for i in range(int(SR * duration)):
+                      t = i / SR
+                      env = min(1.0, t / attack) * math.exp(-decay * t)
+                      if duration - t < 0.015:
+                          env *= max(0.0, (duration - t) / 0.015)
+                      sig = math.sin(2 * math.pi * freq * t) + harmonic * math.sin(2 * math.pi * freq * 2 * t)
+                      out.append(sig * start_amp * env)
+                  return out
+
+              def mix(total_sec, events):
+                  buf = [0.0] * int(SR * total_sec)
+                  for st, smp in events:
+                      off = int(SR * st)
+                      for i, v in enumerate(smp):
+                          if off + i < len(buf):
+                              buf[off + i] += v
+                  return buf
+
+              specs = {
+                  "click.wav": lambda: tone(920, 0.055, 0.22, 55.0, 0.002, 0.08),
+                  "correct.wav": lambda: mix(0.45, [
+                      (0.00, tone(523.25, 0.24, 0.32, 9.0, 0.008, 0.14)),
+                      (0.09, tone(783.99, 0.34, 0.35, 7.5, 0.008, 0.12)),
+                  ]),
+                  "wrong.wav": lambda: mix(0.38, [
+                      (0.00, tone(220.0, 0.18, 0.30, 12.0, 0.008, 0.06)),
+                      (0.11, tone(164.81, 0.25, 0.32, 10.0, 0.008, 0.05)),
+                  ]),
+                  "complete.wav": lambda: mix(0.85, [
+                      (0.00, tone(523.25, 0.35, 0.28, 6.5, 0.008, 0.14)),
+                      (0.09, tone(659.25, 0.38, 0.28, 6.0, 0.008, 0.14)),
+                      (0.18, tone(783.99, 0.42, 0.30, 5.5, 0.008, 0.12)),
+                      (0.28, tone(1046.50, 0.55, 0.32, 4.5, 0.008, 0.10)),
+                  ]),
+              }
+              for name, fn in specs.items():
+                  dest = os.path.join(SOUNDS_DIR, name)
+                  if not os.path.exists(dest):
+                      save_wav(dest, fn())
+                      print(f"Sound generiert: {dest}")
+
+          def download_google_font():
+              base = "https://raw.githubusercontent.com/google/fonts/main/ofl/plusjakartasans/static"
+              files = [
+                  ("PlusJakartaSans-Regular.ttf", 400),
+                  ("PlusJakartaSans-SemiBold.ttf", 600),
+                  ("PlusJakartaSans-Bold.ttf", 700),
+              ]
+              ok = True
+              for fname, _ in files:
+                  dest = os.path.join(FONTS_DIR, fname)
+                  try:
+                      r = requests.get(f"{base}/{fname}", timeout=20)
+                      if r.status_code == 200 and len(r.content) > 10000 and r.content[:4] in (b"\x00\x01\x00\x00", b"OTTO"):
+                          with open(dest, "wb") as f:
+                              f.write(r.content)
+                      else:
+                          ok = False
+                  except Exception:
+                      ok = False
+              if ok:
+                  with open("pubspec.yaml", "a", encoding="utf-8") as f:
+                      f.write("\n  fonts:\n    - family: PlusJakartaSans\n      fonts:\n")
+                      for fname, weight in files:
+                          f.write(f"        - asset: assets/fonts/{fname}\n          weight: {weight}\n")
+                  print("Schriftart PlusJakartaSans erfolgreich eingebunden.")
+              else:
+                  print("Schriftart-Download uebersprungen -> Systemschrift wird genutzt.")
+
+          def main():
+              imgs = find_uploaded_files(IMG_EXTS)
+              print(f"Gefundene eigene Bilder im Repo: {imgs}")
+              used = set()
+
+              icon_src = pick_image(imgs, ("app_icon", "icon", "logo"), (0.85, 1.18), used)
+              banner_src = pick_image(imgs, ("hero_banner", "banner", "hero"), (1.25, 3.0), used)
+              bg_src = pick_image(imgs, ("ocean_bg", "ocean", "bg", "background", "textur"), (0.3, 0.82), used)
+
+              icon_dest = os.path.join(CUSTOM_DIR, "app_icon.png")
+              banner_dest = os.path.join(CUSTOM_DIR, "hero_banner.png")
+              bg_dest = os.path.join(CUSTOM_DIR, "ocean_bg.png")
+
+              if icon_src:
+                  print(f"Nutze eigenes App-Icon: {icon_src}")
+                  ensure_png(icon_src, icon_dest, max_dim=1024)
+              else:
+                  generate_fallback_icon(icon_dest)
+
+              if banner_src:
+                  print(f"Nutze eigenes Hero-Banner: {banner_src}")
+                  ensure_png(banner_src, banner_dest, max_dim=1400)
+              else:
+                  generate_fallback_banner(banner_dest)
+
+              if bg_src:
+                  print(f"Nutze eigenen Hintergrund: {bg_src}")
+                  ensure_png(bg_src, bg_dest, max_dim=1400)
+              else:
+                  generate_fallback_bg(bg_dest)
+
+              install_android_icon(icon_dest)
+              configure_dark_splash()
+              ensure_sounds()
+              download_google_font()
+
+          if __name__ == "__main__":
+              main()
           EOF
 
           cat << 'EOF' > tools/build_dataset.py
@@ -73,7 +339,7 @@ jobs:
           FLAGS_DIR = os.path.join(ASSETS_DIR, "flags")
           COATS_DIR = os.path.join(ASSETS_DIR, "coats")
           DB_PATH = os.path.join(ASSETS_DIR, "world_geo.db")
-          HEADERS = {"User-Agent": "WorldGeoPrivateAppBuilder/1.0"}
+          HEADERS = {"User-Agent": "WorldGeoPrivateAppBuilder/2.0"}
 
           os.makedirs(FLAGS_DIR, exist_ok=True)
           os.makedirs(COATS_DIR, exist_ok=True)
@@ -102,7 +368,7 @@ jobs:
               raise last_err
 
           def fetch_rest_countries():
-              print("Lade Länderdaten von REST Countries (aufgeteilt in kleine Blöcke)...")
+              print("Lade Laenderdaten von REST Countries...")
               urls = [
                   "https://restcountries.com/v3.1/all?fields=cca3,cca2,name,translations,capital,continents",
                   "https://restcountries.com/v3.1/all?fields=cca3,subregion,independent,population,area,latlng",
@@ -112,20 +378,17 @@ jobs:
               for u in urls:
                   data = get_json_with_retry(u, timeout=40, retries=2)
                   if not isinstance(data, list) or len(data) < 50:
-                      raise ValueError(f"Unerwartete API-Antwort ({type(data).__name__}): {str(data)[:200]}")
+                      raise ValueError(f"Unerwartete API-Antwort: {type(data).__name__}")
                   for item in data:
                       if not isinstance(item, dict) or not item.get("cca3"):
                           continue
-                      code = item["cca3"]
-                      merged.setdefault(code, {}).update(item)
+                      merged.setdefault(item["cca3"], {}).update(item)
               return list(merged.values())
 
           def fetch_mledoze_fallback():
               print("Nutze GitHub-Fallback (mledoze/countries)...")
               url = "https://raw.githubusercontent.com/mledoze/countries/master/countries.json"
               data = get_json_with_retry(url, timeout=60, retries=3)
-              if not isinstance(data, list):
-                  raise ValueError("mledoze/countries lieferte keine Liste")
               out = []
               for c in data:
                   if not isinstance(c, dict) or not c.get("cca3"):
@@ -144,11 +407,11 @@ jobs:
               try:
                   return fetch_rest_countries()
               except Exception as e:
-                  print(f"REST Countries nicht nutzbar ({e}) -> wechsle auf Fallback.")
+                  print(f"REST Countries nicht nutzbar ({e}) -> Fallback.")
                   return fetch_mledoze_fallback()
 
           def fetch_wikidata_de_extras():
-              print("Lade deutsche Hauptstädte, Einwohner & Religionen von Wikidata...")
+              print("Lade deutsche Hauptstaedte, Einwohner & Religionen von Wikidata...")
               query = (
                   'SELECT ?iso3 (SAMPLE(?capLabel) AS ?capital_de) '
                   '(MAX(?pop) AS ?population) '
@@ -182,11 +445,11 @@ jobs:
                       }
                   return out
               except Exception as e:
-                  print(f"Wikidata optional übersprungen: {e}")
+                  print(f"Wikidata optional uebersprungen: {e}")
                   return {}
 
           def fetch_natural_earth_polygons():
-              print("Lade Natural Earth GeoJSON...")
+              print("Lade Natural Earth 1:50m GeoJSON (hohe Umriss-Praezision)...")
               url = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_admin_0_countries.geojson"
               geo = get_json_with_retry(url, timeout=60, retries=3)
               polys = {}
@@ -199,7 +462,7 @@ jobs:
                   if not geom or not iso3:
                       continue
                   def round_ring(ring):
-                      return [[round(p[0], 2), round(p[1], 2)] for p in ring]
+                      return [[round(p[0], 4), round(p[1], 4)] for p in ring]
                   if geom["type"] == "Polygon":
                       cleaned = [[round_ring(ring) for ring in geom["coordinates"]]]
                   elif geom["type"] == "MultiPolygon":
@@ -364,6 +627,7 @@ jobs:
 
           cat << 'EOF' > lib/models.dart
           import 'dart:convert';
+          import 'package:flutter/material.dart';
 
           String formatDeInt(int n) {
             final neg = n < 0;
@@ -378,19 +642,28 @@ jobs:
           }
 
           enum QuizCategory {
-            flag('Flaggen'),
-            capital('Hauptstädte'),
-            mapLocate('Weltkarte'),
-            outline('Umrisse'),
-            coatOfArms('Wappen'),
-            population('Einwohnerzahl'),
-            area('Fläche'),
-            currency('Währungen'),
-            language('Sprachen'),
-            religion('Religionen');
+            flag('Flaggen', Icons.flag_rounded),
+            capital('Hauptstädte', Icons.location_city_rounded),
+            mapLocate('Weltkarte', Icons.public_rounded),
+            outline('Umrisse', Icons.crop_free_rounded),
+            coatOfArms('Wappen', Icons.shield_rounded),
+            population('Einwohner', Icons.groups_rounded),
+            area('Fläche', Icons.square_foot_rounded),
+            currency('Währungen', Icons.payments_rounded),
+            language('Sprachen', Icons.translate_rounded),
+            religion('Religionen', Icons.account_balance_rounded);
 
             final String label;
-            const QuizCategory(this.label);
+            final IconData icon;
+            const QuizCategory(this.label, this.icon);
+
+            static QuizCategory? byNameOrNull(String? name) {
+              if (name == null) return null;
+              for (final c in QuizCategory.values) {
+                if (c.name == name) return c;
+              }
+              return null;
+            }
           }
 
           class Region {
@@ -470,6 +743,7 @@ jobs:
             final bool includeTerritories;
             final int questionCount;
             final bool mistakesOnly;
+            final String? focusIso3;
 
             const QuizConfig({
               this.continents = const {},
@@ -478,6 +752,7 @@ jobs:
               this.includeTerritories = true,
               this.questionCount = 20,
               this.mistakesOnly = false,
+              this.focusIso3,
             });
           }
 
@@ -500,6 +775,31 @@ jobs:
           }
           EOF
 
+          cat << 'EOF' > lib/sound_service.dart
+          import 'package:audioplayers/audioplayers.dart';
+
+          class SoundService {
+            static final SoundService instance = SoundService._();
+            SoundService._();
+
+            final AudioPlayer _player = AudioPlayer();
+            bool enabled = true;
+
+            Future<void> _play(String file) async {
+              if (!enabled) return;
+              try {
+                await _player.stop();
+                await _player.play(AssetSource('custom/sounds/$file'));
+              } catch (_) {}
+            }
+
+            void click() => _play('click.wav');
+            void correct() => _play('correct.wav');
+            void wrong() => _play('wrong.wav');
+            void complete() => _play('complete.wav');
+          }
+          EOF
+
           cat << 'EOF' > lib/db_helper.dart
           import 'dart:io';
           import 'package:flutter/services.dart';
@@ -519,10 +819,10 @@ jobs:
               final dbDir = await getDatabasesPath();
               await Directory(dbDir).create(recursive: true);
 
-              final geoPath = join(dbDir, 'world_geo.db');
+              final geoPath = join(dbDir, 'world_geo_v2.db');
               final geoFile = File(geoPath);
-              if (!await geoFile.exists() || await geoFile.length() == 0) {
-                final bytes = await rootBundle.load('assets/world_geo.db');
+              final bytes = await rootBundle.load('assets/world_geo.db');
+              if (!await geoFile.exists() || await geoFile.length() != bytes.lengthInBytes) {
                 await geoFile.writeAsBytes(bytes.buffer.asUint8List(), flush: true);
               }
               _geoDb = await openDatabase(geoPath, readOnly: true);
@@ -634,6 +934,26 @@ jobs:
               ''');
               return res.first;
             }
+
+            Future<List<Map<String, dynamic>>> getCategoryStats() async {
+              return _userDb!.rawQuery('''
+                SELECT
+                  category,
+                  COALESCE(SUM(correct_count), 0) AS correct_sum,
+                  COALESCE(SUM(wrong_count), 0) AS wrong_sum
+                FROM question_stats
+                GROUP BY category
+              ''');
+            }
+
+            Future<List<Map<String, dynamic>>> getTopWeaknesses() async {
+              return _userDb!.query(
+                'question_stats',
+                where: 'wrong_count > 0',
+                orderBy: 'due_for_review DESC, wrong_count DESC',
+                limit: 12,
+              );
+            }
           }
           EOF
 
@@ -651,13 +971,31 @@ jobs:
               QuizConfig config, {
               List<Map<String, dynamic>>? dueMistakes,
             }) {
+              if (config.focusIso3 != null) {
+                Region? target;
+                for (final r in allRegions) {
+                  if (r.iso3 == config.focusIso3) {
+                    target = r;
+                    break;
+                  }
+                }
+                if (target == null) return [];
+                final qs = <QuizQuestion>[];
+                for (final cat in QuizCategory.values) {
+                  final q = _buildQuestion(target, cat, allRegions);
+                  if (q != null) qs.add(q);
+                }
+                qs.shuffle(_rng);
+                return qs;
+              }
+
               if (config.mistakesOnly && dueMistakes != null && dueMistakes.isNotEmpty) {
                 final byCode = {for (final r in allRegions) r.iso3: r};
                 final questions = <QuizQuestion>[];
                 for (final m in dueMistakes.take(config.questionCount)) {
                   final region = byCode[m['iso3']];
-                  final cat = QuizCategory.values.firstWhere((c) => c.name == m['category']);
-                  if (region != null) {
+                  final cat = QuizCategory.byNameOrNull(m['category'] as String?);
+                  if (region != null && cat != null) {
                     final q = _buildQuestion(region, cat, allRegions);
                     if (q != null) questions.add(q);
                   }
@@ -685,7 +1023,7 @@ jobs:
               final usedPairs = <String>{};
               int attempts = 0;
 
-              while (questions.length < config.questionCount && attempts < config.questionCount * 12) {
+              while (questions.length < config.questionCount && attempts < config.questionCount * 14) {
                 attempts++;
                 final region = pool[_rng.nextInt(pool.length)];
                 final cat = cats[_rng.nextInt(cats.length)];
@@ -862,7 +1200,7 @@ jobs:
           import 'package:flutter/material.dart';
           import 'models.dart';
 
-          class InteractiveWorldMap extends StatelessWidget {
+          class InteractiveWorldMap extends StatefulWidget {
             final List<Region> regions;
             final String? highlightedIso3;
             final String? wrongIso3;
@@ -877,39 +1215,74 @@ jobs:
             });
 
             @override
+            State<InteractiveWorldMap> createState() => _InteractiveWorldMapState();
+          }
+
+          class _InteractiveWorldMapState extends State<InteractiveWorldMap> {
+            final TransformationController _ctrl = TransformationController();
+
+            @override
+            void dispose() {
+              _ctrl.dispose();
+              super.dispose();
+            }
+
+            void _resetZoom() {
+              _ctrl.value = Matrix4.identity();
+            }
+
+            @override
             Widget build(BuildContext context) {
-              return Container(
-                color: const Color(0xFF0E2A47),
-                child: InteractiveViewer(
-                  minScale: 1.0,
-                  maxScale: 18.0,
-                  child: Center(
-                    child: AspectRatio(
-                      aspectRatio: 2.0,
-                      child: LayoutBuilder(
-                        builder: (context, constraints) {
-                          final size = Size(constraints.maxWidth, constraints.maxHeight);
-                          return GestureDetector(
-                            onTapUp: onRegionTap == null
-                                ? null
-                                : (details) {
-                                    final hit = _hitTest(details.localPosition, size);
-                                    if (hit != null) onRegionTap!(hit);
-                                  },
-                            child: CustomPaint(
-                              size: size,
-                              painter: _WorldMapPainter(
-                                regions: regions,
-                                highlightedIso3: highlightedIso3,
-                                wrongIso3: wrongIso3,
-                              ),
-                            ),
-                          );
-                        },
+              return Stack(
+                children: [
+                  Container(
+                    color: const Color(0xFF0A1929),
+                    child: InteractiveViewer(
+                      transformationController: _ctrl,
+                      minScale: 1.0,
+                      maxScale: 20.0,
+                      child: Center(
+                        child: AspectRatio(
+                          aspectRatio: 2.0,
+                          child: LayoutBuilder(
+                            builder: (context, constraints) {
+                              final size = Size(constraints.maxWidth, constraints.maxHeight);
+                              return GestureDetector(
+                                onTapUp: widget.onRegionTap == null
+                                    ? null
+                                    : (details) {
+                                        final hit = _hitTest(details.localPosition, size);
+                                        if (hit != null) widget.onRegionTap!(hit);
+                                      },
+                                child: CustomPaint(
+                                  size: size,
+                                  painter: _WorldMapPainter(
+                                    regions: widget.regions,
+                                    highlightedIso3: widget.highlightedIso3,
+                                    wrongIso3: widget.wrongIso3,
+                                  ),
+                                ),
+                              );
+                            },
+                          ),
+                        ),
                       ),
                     ),
                   ),
-                ),
+                  Positioned(
+                    right: 10,
+                    bottom: 10,
+                    child: Material(
+                      color: const Color(0xFF132234).withAlpha(220),
+                      shape: const CircleBorder(),
+                      child: IconButton(
+                        tooltip: 'Zoom zurücksetzen',
+                        icon: const Icon(Icons.my_location_rounded, color: Colors.white70, size: 20),
+                        onPressed: _resetZoom,
+                      ),
+                    ),
+                  ),
+                ],
               );
             }
 
@@ -917,16 +1290,26 @@ jobs:
               final lng = (tap.dx / size.width) * 360.0 - 180.0;
               final lat = 90.0 - (tap.dy / size.height) * 180.0;
 
-              for (final r in regions) {
+              for (final r in widget.regions) {
                 if (r.polygons == null) continue;
                 for (final poly in r.polygons!) {
-                  if (poly.isNotEmpty && _pointInRing(lng, lat, poly.first)) return r;
+                  if (poly.isEmpty || poly.first.isEmpty) continue;
+                  if (_pointInRing(lng, lat, poly.first)) {
+                    bool inHole = false;
+                    for (int h = 1; h < poly.length; h++) {
+                      if (_pointInRing(lng, lat, poly[h])) {
+                        inHole = true;
+                        break;
+                      }
+                    }
+                    if (!inHole) return r;
+                  }
                 }
               }
 
               Region? nearest;
-              double bestDist = 4.5;
-              for (final r in regions) {
+              double bestDist = 4.2;
+              for (final r in widget.regions) {
                 final d = sqrt(pow(r.lng - lng, 2) + pow(r.lat - lat, 2));
                 if (d < bestDist) {
                   bestDist = d;
@@ -958,22 +1341,34 @@ jobs:
 
             @override
             void paint(Canvas canvas, Size size) {
-              canvas.drawRect(Offset.zero & size, Paint()..color = const Color(0xFF0E2A47));
+              canvas.drawRect(Offset.zero & size, Paint()..color = const Color(0xFF0A1929));
+
+              final gridPaint = Paint()
+                ..color = const Color(0xFF1A3550).withAlpha(110)
+                ..strokeWidth = 0.4;
+              for (int lon = -150; lon <= 150; lon += 30) {
+                final x = ((lon + 180.0) / 360.0) * size.width;
+                canvas.drawLine(Offset(x, 0), Offset(x, size.height), gridPaint);
+              }
+              for (int lat = -60; lat <= 60; lat += 30) {
+                final y = ((90.0 - lat) / 180.0) * size.height;
+                canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
+              }
 
               final borderPaint = Paint()
-                ..color = const Color(0xFF1F3B57)
+                ..color = const Color(0xFF0E2235)
                 ..style = PaintingStyle.stroke
-                ..strokeWidth = 0.4;
+                ..strokeWidth = 0.45;
 
               for (final r in regions) {
                 if (r.polygons == null) continue;
-                Color fill = const Color(0xFF3A7D5C);
+                Color fill = const Color(0xFF28594A);
                 if (r.iso3 == highlightedIso3) fill = const Color(0xFF2ECC71);
                 if (r.iso3 == wrongIso3) fill = const Color(0xFFE74C3C);
 
                 final fillPaint = Paint()..color = fill;
                 for (final poly in r.polygons!) {
-                  final path = Path();
+                  final path = Path()..fillType = PathFillType.evenOdd;
                   for (final ring in poly) {
                     for (int i = 0; i < ring.length; i++) {
                       final x = ((ring[i][0] + 180.0) / 360.0) * size.width;
@@ -997,67 +1392,184 @@ jobs:
                 old.highlightedIso3 != highlightedIso3 || old.wrongIso3 != wrongIso3;
           }
 
+          /// Korrekte Umriss-Darstellung mit cos(lat)-Projektion, Insel-Clustering,
+          /// Datumsgrenzen-Korrektur und Enklaven-Aussparung (PathFillType.evenOdd).
           class CountryOutlineWidget extends StatelessWidget {
             final Region region;
-            const CountryOutlineWidget({super.key, required this.region});
+            final double height;
+            const CountryOutlineWidget({super.key, required this.region, this.height = 200});
 
             @override
             Widget build(BuildContext context) {
-              return CustomPaint(
-                size: const Size(double.infinity, 180),
-                painter: _OutlinePainter(region),
+              return Container(
+                height: height,
+                width: double.infinity,
+                decoration: BoxDecoration(
+                  color: const Color(0xFF0E1E2E),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: const Color(0xFF21374F)),
+                ),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(17),
+                  child: CustomPaint(
+                    size: Size(double.infinity, height),
+                    painter: _OutlinePainter(region),
+                  ),
+                ),
               );
             }
+          }
+
+          class _PolyStats {
+            final List<List<List<double>>> poly;
+            final double area;
+            final double minX, maxX, minY, maxY;
+            _PolyStats(this.poly, this.area, this.minX, this.maxX, this.minY, this.maxY);
           }
 
           class _OutlinePainter extends CustomPainter {
             final Region region;
             _OutlinePainter(this.region);
 
+            double _ringArea(List<List<double>> ring) {
+              double sum = 0;
+              for (int i = 0; i < ring.length; i++) {
+                final a = ring[i];
+                final b = ring[(i + 1) % ring.length];
+                sum += (a[0] * b[1]) - (b[0] * a[1]);
+              }
+              return sum.abs() * 0.5;
+            }
+
+            List<List<List<double>>> _shiftPoly(List<List<List<double>>> poly, bool shiftAntimeridian) {
+              if (!shiftAntimeridian) return poly;
+              return poly
+                  .map((ring) => ring.map((pt) => [pt[0] < 0 ? pt[0] + 360.0 : pt[0], pt[1]]).toList())
+                  .toList();
+            }
+
             @override
             void paint(Canvas canvas, Size size) {
-              final polys = region.polygons?.where((p) => p.isNotEmpty && p.first.isNotEmpty).toList();
-              if (polys == null || polys.isEmpty) return;
-
-              final mainPoly = polys.reduce((a, b) => a.first.length >= b.first.length ? a : b);
-
-              double minX = 180, maxX = -180, minY = 90, maxY = -90;
-              for (final pt in mainPoly.first) {
-                minX = min(minX, pt[0]);
-                maxX = max(maxX, pt[0]);
-                minY = min(minY, pt[1]);
-                maxY = max(maxY, pt[1]);
+              final gridPaint = Paint()
+                ..color = const Color(0xFF1F3A56).withAlpha(90)
+                ..strokeWidth = 0.7;
+              for (double x = 28; x < size.width; x += 28) {
+                canvas.drawLine(Offset(x, 0), Offset(x, size.height), gridPaint);
+              }
+              for (double y = 28; y < size.height; y += 28) {
+                canvas.drawLine(Offset(0, y), Offset(size.width, y), gridPaint);
               }
 
-              final spanX = max(0.01, maxX - minX);
-              final spanY = max(0.01, maxY - minY);
-              const pad = 16.0;
+              final rawPolys = region.polygons?.where((p) => p.isNotEmpty && p.first.length >= 3).toList();
+              if (rawPolys == null || rawPolys.isEmpty) return;
+
+              // 1. Datumsgrenze pruefen (Russland, Fidschi, Kiribati, USA/Aleuten)
+              double rawMinX = 180, rawMaxX = -180;
+              double shMinX = 360, shMaxX = 0;
+              for (final poly in rawPolys) {
+                for (final pt in poly.first) {
+                  rawMinX = min(rawMinX, pt[0]);
+                  rawMaxX = max(rawMaxX, pt[0]);
+                  final sx = pt[0] < 0 ? pt[0] + 360.0 : pt[0];
+                  shMinX = min(shMinX, sx);
+                  shMaxX = max(shMaxX, sx);
+                }
+              }
+              final useShift = (shMaxX - shMinX) < (rawMaxX - rawMinX) - 10.0;
+
+              // 2. Flaeche & Bounding-Box je Teil-Polygon bestimmen
+              final stats = <_PolyStats>[];
+              for (final rawPoly in rawPolys) {
+                final poly = _shiftPoly(rawPoly, useShift);
+                double pMinX = 999, pMaxX = -999, pMinY = 999, pMaxY = -999;
+                for (final pt in poly.first) {
+                  pMinX = min(pMinX, pt[0]);
+                  pMaxX = max(pMaxX, pt[0]);
+                  pMinY = min(pMinY, pt[1]);
+                  pMaxY = max(pMaxY, pt[1]);
+                }
+                final midLat = (pMinY + pMaxY) * 0.5;
+                final cosF = max(0.15, cos(midLat * pi / 180.0));
+                final area = _ringArea(poly.first) * cosF;
+                stats.add(_PolyStats(poly, area, pMinX, pMaxX, pMinY, pMaxY));
+              }
+
+              stats.sort((a, b) => b.area.compareTo(a.area));
+              final core = stats.first;
+
+              // 3. Intelligentes Insel-Clustering
+              final coreSpan = max(core.maxX - core.minX, core.maxY - core.minY);
+              final margin = min(14.0, max(5.5, coreSpan * 0.55));
+              final selected = <_PolyStats>[core];
+              for (int i = 1; i < stats.length; i++) {
+                final s = stats[i];
+                final dx = s.maxX < core.minX
+                    ? core.minX - s.maxX
+                    : (s.minX > core.maxX ? s.minX - core.maxX : 0.0);
+                final dy = s.maxY < core.minY
+                    ? core.minY - s.maxY
+                    : (s.minY > core.maxY ? s.minY - core.maxY : 0.0);
+                final dist = sqrt(dx * dx + dy * dy);
+                if (dist <= margin) {
+                  selected.add(s);
+                }
+              }
+
+              // 4. Lokale cos(Breitengrad)-Projektion
+              double minLat = 90, maxLat = -90;
+              for (final s in selected) {
+                minLat = min(minLat, s.minY);
+                maxLat = max(maxLat, s.maxY);
+              }
+              final midLat = (minLat + maxLat) * 0.5;
+              final cosScale = max(0.18, cos(midLat * pi / 180.0));
+
+              double minX = double.infinity, maxX = double.negativeInfinity;
+              double minY = double.infinity, maxY = double.negativeInfinity;
+              for (final s in selected) {
+                minX = min(minX, s.minX * cosScale);
+                maxX = max(maxX, s.maxX * cosScale);
+                minY = min(minY, s.minY);
+                maxY = max(maxY, s.maxY);
+              }
+
+              final spanX = max(0.005, maxX - minX);
+              final spanY = max(0.005, maxY - minY);
+              const pad = 20.0;
               final scale = min((size.width - pad * 2) / spanX, (size.height - pad * 2) / spanY);
               final offsetX = (size.width - spanX * scale) / 2;
               final offsetY = (size.height - spanY * scale) / 2;
 
-              final path = Path();
-              for (final ring in mainPoly) {
-                for (int i = 0; i < ring.length; i++) {
-                  final x = offsetX + (ring[i][0] - minX) * scale;
-                  final y = offsetY + (maxY - ring[i][1]) * scale;
-                  if (i == 0) {
-                    path.moveTo(x, y);
-                  } else {
-                    path.lineTo(x, y);
-                  }
-                }
-                path.close();
-              }
+              final fillPaint = Paint()
+                ..shader = const LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Color(0xFF34D399), Color(0xFF1B8A5A)],
+                ).createShader(Offset.zero & size);
 
-              canvas.drawPath(path, Paint()..color = const Color(0xFF4CAF50));
-              canvas.drawPath(
-                path,
-                Paint()
-                  ..color = Colors.white70
-                  ..style = PaintingStyle.stroke
-                  ..strokeWidth = 1.5,
-              );
+              final strokePaint = Paint()
+                ..color = const Color(0xFFA7F3D0)
+                ..style = PaintingStyle.stroke
+                ..strokeWidth = 1.4
+                ..strokeJoin = StrokeJoin.round;
+
+              for (final s in selected) {
+                final path = Path()..fillType = PathFillType.evenOdd;
+                for (final ring in s.poly) {
+                  for (int i = 0; i < ring.length; i++) {
+                    final px = offsetX + (ring[i][0] * cosScale - minX) * scale;
+                    final py = offsetY + (maxY - ring[i][1]) * scale;
+                    if (i == 0) {
+                      path.moveTo(px, py);
+                    } else {
+                      path.lineTo(px, py);
+                    }
+                  }
+                  path.close();
+                }
+                canvas.drawPath(path, fillPaint);
+                canvas.drawPath(path, strokePaint);
+              }
             }
 
             @override
@@ -1067,10 +1579,12 @@ jobs:
 
           cat << 'EOF' > lib/main.dart
           import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
           import 'db_helper.dart';
           import 'map_widget.dart';
           import 'models.dart';
           import 'quiz_engine.dart';
+          import 'sound_service.dart';
 
           void main() async {
             WidgetsFlutterBinding.ensureInitialized();
@@ -1078,26 +1592,139 @@ jobs:
             runApp(const WorldGeoApp());
           }
 
-          class WorldGeoApp extends StatelessWidget {
+          class AtlasColors {
+            static const navy = Color(0xFF0B1622);
+            static const card = Color(0xFF132234);
+            static const cardBorder = Color(0xFF21374F);
+            static const emerald = Color(0xFF2ECC71);
+            static const gold = Color(0xFFF5B041);
+            static const coral = Color(0xFFE74C3C);
+          }
+
+          class WorldGeoApp extends StatefulWidget {
             const WorldGeoApp({super.key});
+            @override
+            State<WorldGeoApp> createState() => _WorldGeoAppState();
+          }
+
+          class _WorldGeoAppState extends State<WorldGeoApp> {
+            ThemeMode _themeMode = ThemeMode.dark;
+
+            void _toggleTheme() {
+              SoundService.instance.click();
+              setState(() {
+                _themeMode = _themeMode == ThemeMode.dark ? ThemeMode.light : ThemeMode.dark;
+              });
+            }
 
             @override
             Widget build(BuildContext context) {
               return MaterialApp(
                 title: 'World Geography',
                 debugShowCheckedModeBanner: false,
-                theme: ThemeData(
-                  colorSchemeSeed: const Color(0xFF1B7F5C),
-                  brightness: Brightness.dark,
+                themeMode: _themeMode,
+                darkTheme: ThemeData(
                   useMaterial3: true,
+                  brightness: Brightness.dark,
+                  fontFamily: 'PlusJakartaSans',
+                  scaffoldBackgroundColor: AtlasColors.navy,
+                  colorScheme: ColorScheme.fromSeed(
+                    seedColor: AtlasColors.emerald,
+                    brightness: Brightness.dark,
+                    surface: AtlasColors.card,
+                    primary: AtlasColors.emerald,
+                    secondary: AtlasColors.gold,
+                  ),
+                  appBarTheme: const AppBarTheme(
+                    backgroundColor: Colors.transparent,
+                    elevation: 0,
+                    scrolledUnderElevation: 0,
+                  ),
                 ),
-                home: const MainShell(),
+                theme: ThemeData(
+                  useMaterial3: true,
+                  brightness: Brightness.light,
+                  fontFamily: 'PlusJakartaSans',
+                  scaffoldBackgroundColor: const Color(0xFFF4F7FA),
+                  colorScheme: ColorScheme.fromSeed(
+                    seedColor: const Color(0xFF1B8A5A),
+                    brightness: Brightness.light,
+                  ),
+                ),
+                home: MainShell(
+                  isDark: _themeMode == ThemeMode.dark,
+                  onToggleTheme: _toggleTheme,
+                ),
+              );
+            }
+          }
+
+          class AtlasBackdrop extends StatelessWidget {
+            final Widget child;
+            const AtlasBackdrop({super.key, required this.child});
+
+            @override
+            Widget build(BuildContext context) {
+              final isDark = Theme.of(context).brightness == Brightness.dark;
+              if (!isDark) return child;
+              return Stack(
+                fit: StackFit.expand,
+                children: [
+                  Opacity(
+                    opacity: 0.32,
+                    child: Image.asset(
+                      'assets/custom/ocean_bg.png',
+                      fit: BoxFit.cover,
+                      errorBuilder: (_, __, ___) => const SizedBox.shrink(),
+                    ),
+                  ),
+                  child,
+                ],
+              );
+            }
+          }
+
+          class AtlasCard extends StatelessWidget {
+            final Widget child;
+            final EdgeInsetsGeometry padding;
+            final VoidCallback? onTap;
+            final Color? borderColor;
+            final Color? color;
+
+            const AtlasCard({
+              super.key,
+              required this.child,
+              this.padding = const EdgeInsets.all(16),
+              this.onTap,
+              this.borderColor,
+              this.color,
+            });
+
+            @override
+            Widget build(BuildContext context) {
+              final isDark = Theme.of(context).brightness == Brightness.dark;
+              final bg = color ?? (isDark ? AtlasColors.card.withAlpha(230) : Colors.white);
+              final border = borderColor ?? (isDark ? AtlasColors.cardBorder : const Color(0xFFDCE4EE));
+
+              return Material(
+                color: bg,
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(18),
+                  side: BorderSide(color: border, width: 1.2),
+                ),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  onTap: onTap,
+                  child: Padding(padding: padding, child: child),
+                ),
               );
             }
           }
 
           class MainShell extends StatefulWidget {
-            const MainShell({super.key});
+            final bool isDark;
+            final VoidCallback onToggleTheme;
+            const MainShell({super.key, required this.isDark, required this.onToggleTheme});
             @override
             State<MainShell> createState() => _MainShellState();
           }
@@ -1105,6 +1732,7 @@ jobs:
           class _MainShellState extends State<MainShell> {
             int _tab = 0;
             List<Region> _regions = [];
+            int _statsRefreshTick = 0;
 
             @override
             void initState() {
@@ -1112,25 +1740,56 @@ jobs:
               DbHelper.instance.getAllRegions().then((r) => setState(() => _regions = r));
             }
 
+            void _refreshStats() => setState(() => _statsRefreshTick++);
+
             @override
             Widget build(BuildContext context) {
               if (_regions.isEmpty) {
-                return const Scaffold(body: Center(child: CircularProgressIndicator()));
+                return const Scaffold(
+                  body: Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CircularProgressIndicator(color: AtlasColors.emerald),
+                        SizedBox(height: 16),
+                        Text('Welt-Atlas wird geladen...'),
+                      ],
+                    ),
+                  ),
+                );
               }
               final pages = [
-                QuizSetupTab(regions: _regions),
-                EncyclopediaTab(regions: _regions),
-                const StatsTab(),
+                QuizSetupTab(
+                  regions: _regions,
+                  isDark: widget.isDark,
+                  onToggleTheme: widget.onToggleTheme,
+                  refreshTick: _statsRefreshTick,
+                  onQuizFinished: _refreshStats,
+                ),
+                EncyclopediaTab(
+                  regions: _regions,
+                  onQuizFinished: _refreshStats,
+                ),
+                StatsTab(
+                  key: ValueKey(_statsRefreshTick),
+                  regions: _regions,
+                  onQuizFinished: _refreshStats,
+                ),
               ];
               return Scaffold(
-                body: pages[_tab],
+                body: AtlasBackdrop(child: pages[_tab]),
                 bottomNavigationBar: NavigationBar(
+                  backgroundColor: widget.isDark ? AtlasColors.card : Colors.white,
+                  indicatorColor: AtlasColors.emerald.withAlpha(45),
                   selectedIndex: _tab,
-                  onDestinationSelected: (i) => setState(() => _tab = i),
+                  onDestinationSelected: (i) {
+                    SoundService.instance.click();
+                    setState(() => _tab = i);
+                  },
                   destinations: const [
-                    NavigationDestination(icon: Icon(Icons.public), label: 'Quiz'),
-                    NavigationDestination(icon: Icon(Icons.menu_book), label: 'Enzyklopädie'),
-                    NavigationDestination(icon: Icon(Icons.bar_chart), label: 'Statistik'),
+                    NavigationDestination(icon: Icon(Icons.public_rounded), label: 'Quiz'),
+                    NavigationDestination(icon: Icon(Icons.menu_book_rounded), label: 'Atlas'),
+                    NavigationDestination(icon: Icon(Icons.bar_chart_rounded), label: 'Statistik'),
                   ],
                 ),
               );
@@ -1139,7 +1798,20 @@ jobs:
 
           class QuizSetupTab extends StatefulWidget {
             final List<Region> regions;
-            const QuizSetupTab({super.key, required this.regions});
+            final bool isDark;
+            final VoidCallback onToggleTheme;
+            final int refreshTick;
+            final VoidCallback onQuizFinished;
+
+            const QuizSetupTab({
+              super.key,
+              required this.regions,
+              required this.isDark,
+              required this.onToggleTheme,
+              required this.refreshTick,
+              required this.onQuizFinished,
+            });
+
             @override
             State<QuizSetupTab> createState() => _QuizSetupTabState();
           }
@@ -1150,114 +1822,467 @@ jobs:
             int _maxDifficulty = 4;
             int _questionCount = 20;
             bool _includeTerritories = true;
+            bool _soundOn = SoundService.instance.enabled;
+            int _openMistakes = 0;
 
             static const _allContinents = [
               'Europa', 'Asien', 'Afrika', 'Nordamerika', 'Südamerika', 'Ozeanien'
             ];
 
-            void _startQuiz({bool mistakesOnly = false}) async {
+            @override
+            void initState() {
+              super.initState();
+              _loadMistakeCount();
+            }
+
+            @override
+            void didUpdateWidget(covariant QuizSetupTab oldWidget) {
+              super.didUpdateWidget(oldWidget);
+              if (oldWidget.refreshTick != widget.refreshTick) {
+                _loadMistakeCount();
+              }
+            }
+
+            Future<void> _loadMistakeCount() async {
+              final sum = await DbHelper.instance.getSummaryStats();
+              if (mounted) {
+                setState(() => _openMistakes = (sum['open_mistakes'] as num).toInt());
+              }
+            }
+
+            int _matchingPoolCount() {
+              return widget.regions.where((r) {
+                if (_continents.isNotEmpty && !_continents.contains(r.continentDe)) return false;
+                if (r.difficulty > _maxDifficulty) return false;
+                if (!_includeTerritories && !r.isIndependent) return false;
+                return true;
+              }).length;
+            }
+
+            Future<void> _launchQuiz(QuizConfig config, String modeLabel) async {
+              SoundService.instance.click();
               final engine = QuizEngine(widget.regions);
-              final due = mistakesOnly ? await DbHelper.instance.getDueMistakes() : null;
-              final questions = engine.generateQuiz(
-                QuizConfig(
-                  continents: _continents,
-                  categories: _categories,
-                  maxDifficulty: _maxDifficulty,
-                  includeTerritories: _includeTerritories,
-                  questionCount: _questionCount,
-                  mistakesOnly: mistakesOnly,
-                ),
-                dueMistakes: due,
-              );
+              final due = config.mistakesOnly ? await DbHelper.instance.getDueMistakes() : null;
+              final questions = engine.generateQuiz(config, dueMistakes: due);
 
               if (!mounted) return;
               if (questions.isEmpty) {
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
-                    content: Text(mistakesOnly
-                        ? 'Keine offenen Fehler zum Wiederholen.'
+                    behavior: SnackBarBehavior.floating,
+                    content: Text(config.mistakesOnly
+                        ? 'Keine offenen Fehler zum Wiederholen – stark!'
                         : 'Zu wenige Länder für diese Filterkombination.'),
                   ),
                 );
                 return;
               }
 
-              Navigator.of(context).push(MaterialPageRoute(
+              await Navigator.of(context).push(MaterialPageRoute(
                 builder: (_) => QuizPlayScreen(
                   allRegions: widget.regions,
                   questions: questions,
-                  modeLabel: mistakesOnly ? 'Fehler-Training' : 'Freies Quiz',
+                  modeLabel: modeLabel,
                 ),
               ));
+              widget.onQuizFinished();
+              _loadMistakeCount();
             }
 
             @override
             Widget build(BuildContext context) {
-              return Scaffold(
-                appBar: AppBar(title: const Text('World Geography')),
-                body: ListView(
-                  padding: const EdgeInsets.all(16),
+              final poolCount = _matchingPoolCount();
+              return SafeArea(
+                child: ListView(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
                   children: [
-                    FilledButton.icon(
-                      onPressed: () => _startQuiz(mistakesOnly: false),
-                      icon: const Icon(Icons.play_arrow),
-                      label: Text('Quiz starten ($_questionCount Fragen)'),
+                    Row(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(10),
+                          child: Image.asset(
+                            'assets/custom/app_icon.png',
+                            width: 34,
+                            height: 34,
+                            errorBuilder: (_, __, ___) => const Icon(Icons.public, color: AtlasColors.emerald, size: 32),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        const Expanded(
+                          child: Text(
+                            'World Geography',
+                            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: _soundOn ? 'Ton aus' : 'Ton an',
+                          icon: Icon(_soundOn ? Icons.volume_up_rounded : Icons.volume_off_rounded),
+                          onPressed: () {
+                            setState(() {
+                              _soundOn = !_soundOn;
+                              SoundService.instance.enabled = _soundOn;
+                            });
+                            if (_soundOn) SoundService.instance.click();
+                          },
+                        ),
+                        IconButton(
+                          tooltip: 'Design wechseln',
+                          icon: Icon(widget.isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded),
+                          onPressed: widget.onToggleTheme,
+                        ),
+                      ],
                     ),
-                    const SizedBox(height: 8),
-                    OutlinedButton.icon(
-                      onPressed: () => _startQuiz(mistakesOnly: true),
-                      icon: const Icon(Icons.replay),
-                      label: const Text('Fehler-Wiederholung starten'),
+                    const SizedBox(height: 14),
+
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(22),
+                      child: Stack(
+                        children: [
+                          Positioned.fill(
+                            child: Image.asset(
+                              'assets/custom/hero_banner.png',
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, __, ___) => Container(color: AtlasColors.card),
+                            ),
+                          ),
+                          Positioned.fill(
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.centerLeft,
+                                  end: Alignment.centerRight,
+                                  colors: [
+                                    AtlasColors.navy.withAlpha(235),
+                                    AtlasColors.navy.withAlpha(150),
+                                    AtlasColors.navy.withAlpha(70),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.all(20),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: AtlasColors.emerald.withAlpha(45),
+                                    borderRadius: BorderRadius.circular(20),
+                                    border: Border.all(color: AtlasColors.emerald.withAlpha(120)),
+                                  ),
+                                  child: Text(
+                                    '${widget.regions.length} Regionen offline',
+                                    style: const TextStyle(
+                                      color: AtlasColors.emerald,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 12),
+                                const Text(
+                                  'Bereit für die nächste\nWeltreise?',
+                                  style: TextStyle(
+                                    color: Colors.white,
+                                    fontSize: 22,
+                                    fontWeight: FontWeight.bold,
+                                    height: 1.2,
+                                  ),
+                                ),
+                                const SizedBox(height: 16),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 10,
+                                  children: [
+                                    FilledButton.icon(
+                                      style: FilledButton.styleFrom(
+                                        backgroundColor: AtlasColors.emerald,
+                                        foregroundColor: AtlasColors.navy,
+                                        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                                        textStyle: const TextStyle(fontWeight: FontWeight.bold),
+                                      ),
+                                      onPressed: () => _launchQuiz(const QuizConfig(questionCount: 20), 'Weltweit Schnellstart'),
+                                      icon: const Icon(Icons.play_arrow_rounded),
+                                      label: const Text('Schnellstart'),
+                                    ),
+                                    if (_openMistakes > 0)
+                                      FilledButton.tonalIcon(
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: AtlasColors.gold.withAlpha(45),
+                                          foregroundColor: AtlasColors.gold,
+                                          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                                        ),
+                                        onPressed: () => _launchQuiz(
+                                          const QuizConfig(mistakesOnly: true, questionCount: 20),
+                                          'Fehler-Training',
+                                        ),
+                                        icon: const Icon(Icons.replay_rounded, size: 18),
+                                        label: Text('$_openMistakes Fehler üben'),
+                                      ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                    const Divider(height: 32),
-                    const Text('Kontinente (leer = Weltweit)', style: TextStyle(fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      children: _allContinents.map((c) => FilterChip(
-                        label: Text(c),
-                        selected: _continents.contains(c),
-                        onSelected: (v) => setState(() => v ? _continents.add(c) : _continents.remove(c)),
-                      )).toList(),
+                    const SizedBox(height: 22),
+
+                    const Text('Beliebte Modi', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      height: 108,
+                      child: ListView(
+                        scrollDirection: Axis.horizontal,
+                        children: [
+                          _modeCard(
+                            'Flaggen-Sprint',
+                            '15 Flaggen weltweit',
+                            Icons.flag_rounded,
+                            AtlasColors.emerald,
+                            () => _launchQuiz(
+                              const QuizConfig(categories: {QuizCategory.flag}, questionCount: 15),
+                              'Flaggen-Sprint',
+                            ),
+                          ),
+                          _modeCard(
+                            'Europa-Tour',
+                            'Hauptstädte & Karte',
+                            Icons.euro_rounded,
+                            const Color(0xFF38BDF8),
+                            () => _launchQuiz(
+                              const QuizConfig(
+                                continents: {'Europa'},
+                                categories: {QuizCategory.capital, QuizCategory.mapLocate},
+                                questionCount: 20,
+                              ),
+                              'Europa-Tour',
+                            ),
+                          ),
+                          _modeCard(
+                            'Umrisse-Profi',
+                            '15 Länder-Silhouetten',
+                            Icons.crop_free_rounded,
+                            AtlasColors.gold,
+                            () => _launchQuiz(
+                              const QuizConfig(
+                                categories: {QuizCategory.outline},
+                                maxDifficulty: 3,
+                                questionCount: 15,
+                              ),
+                              'Umrisse-Profi',
+                            ),
+                          ),
+                          _modeCard(
+                            'Weltkarte',
+                            '15 Ziele antippen',
+                            Icons.public_rounded,
+                            const Color(0xFFA78BFA),
+                            () => _launchQuiz(
+                              const QuizConfig(
+                                categories: {QuizCategory.mapLocate},
+                                maxDifficulty: 3,
+                                questionCount: 15,
+                              ),
+                              'Weltkarte-Profi',
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
-                    const SizedBox(height: 20),
-                    const Text('Kategorien (leer = Alle)', style: TextStyle(fontWeight: FontWeight.bold)),
-                    const SizedBox(height: 8),
-                    Wrap(
-                      spacing: 8,
-                      children: QuizCategory.values.map((cat) => FilterChip(
-                        label: Text(cat.label),
-                        selected: _categories.contains(cat),
-                        onSelected: (v) => setState(() => v ? _categories.add(cat) : _categories.remove(cat)),
-                      )).toList(),
-                    ),
-                    const SizedBox(height: 20),
-                    Text('Schwierigkeitsstufe: bis Level $_maxDifficulty',
-                        style: const TextStyle(fontWeight: FontWeight.bold)),
-                    Slider(
-                      value: _maxDifficulty.toDouble(),
-                      min: 1,
-                      max: 4,
-                      divisions: 3,
-                      label: 'Level $_maxDifficulty',
-                      onChanged: (v) => setState(() => _maxDifficulty = v.round()),
-                    ),
-                    Text('Fragenanzahl: $_questionCount', style: const TextStyle(fontWeight: FontWeight.bold)),
-                    Slider(
-                      value: _questionCount.toDouble(),
-                      min: 5,
-                      max: 50,
-                      divisions: 9,
-                      label: '$_questionCount',
-                      onChanged: (v) => setState(() => _questionCount = v.round()),
-                    ),
-                    SwitchListTile(
-                      contentPadding: EdgeInsets.zero,
-                      title: const Text('Inseln & Überseegebiete einbeziehen'),
-                      value: _includeTerritories,
-                      onChanged: (v) => setState(() => _includeTerritories = v),
+                    const SizedBox(height: 24),
+
+                    const Text('Eigenes Quiz konfigurieren', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 10),
+                    AtlasCard(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          const Text('Kontinente (leer = Weltweit)', style: TextStyle(fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: _allContinents.map((c) {
+                              final cnt = widget.regions.where((r) => r.continentDe == c).length;
+                              final sel = _continents.contains(c);
+                              return FilterChip(
+                                label: Text('$c ($cnt)'),
+                                selected: sel,
+                                selectedColor: AtlasColors.emerald.withAlpha(55),
+                                checkmarkColor: AtlasColors.emerald,
+                                onSelected: (v) {
+                                  SoundService.instance.click();
+                                  setState(() => v ? _continents.add(c) : _continents.remove(c));
+                                },
+                              );
+                            }).toList(),
+                          ),
+                          const SizedBox(height: 18),
+                          const Text('Kategorien (leer = Alle 10)', style: TextStyle(fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 10),
+                          GridView.count(
+                            crossAxisCount: 2,
+                            shrinkWrap: true,
+                            physics: const NeverScrollableScrollPhysics(),
+                            childAspectRatio: 3.1,
+                            mainAxisSpacing: 8,
+                            crossAxisSpacing: 8,
+                            children: QuizCategory.values.map((cat) {
+                              final sel = _categories.contains(cat);
+                              return InkWell(
+                                borderRadius: BorderRadius.circular(12),
+                                onTap: () {
+                                  SoundService.instance.click();
+                                  setState(() => sel ? _categories.remove(cat) : _categories.add(cat));
+                                },
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                                  decoration: BoxDecoration(
+                                    color: sel ? AtlasColors.emerald.withAlpha(45) : Colors.transparent,
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(
+                                      color: sel ? AtlasColors.emerald : AtlasColors.cardBorder,
+                                      width: sel ? 1.5 : 1.0,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    children: [
+                                      Icon(cat.icon, size: 18, color: sel ? AtlasColors.emerald : null),
+                                      const SizedBox(width: 8),
+                                      Expanded(
+                                        child: Text(
+                                          cat.label,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13,
+                                            fontWeight: sel ? FontWeight.bold : FontWeight.normal,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                          const SizedBox(height: 18),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              const Text('Schwierigkeit', style: TextStyle(fontWeight: FontWeight.w600)),
+                              Text(
+                                _maxDifficulty == 1
+                                    ? 'Leicht (Level 1)'
+                                    : _maxDifficulty == 2
+                                        ? 'Mittel (bis Level 2)'
+                                        : _maxDifficulty == 3
+                                            ? 'Schwer (bis Level 3)'
+                                            : 'Experte (Alle)',
+                                style: const TextStyle(color: AtlasColors.emerald, fontWeight: FontWeight.w600),
+                              ),
+                            ],
+                          ),
+                          Slider(
+                            value: _maxDifficulty.toDouble(),
+                            min: 1,
+                            max: 4,
+                            divisions: 3,
+                            activeColor: AtlasColors.emerald,
+                            onChanged: (v) => setState(() => _maxDifficulty = v.round()),
+                          ),
+                          const SizedBox(height: 6),
+                          const Text('Fragenanzahl', style: TextStyle(fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 8),
+                          Row(
+                            children: [10, 20, 30, 50].map((n) {
+                              final sel = _questionCount == n;
+                              return Expanded(
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                                  child: ChoiceChip(
+                                    label: Center(child: Text('$n')),
+                                    selected: sel,
+                                    selectedColor: AtlasColors.emerald.withAlpha(55),
+                                    onSelected: (_) {
+                                      SoundService.instance.click();
+                                      setState(() => _questionCount = n);
+                                    },
+                                  ),
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                          const SizedBox(height: 8),
+                          SwitchListTile(
+                            contentPadding: EdgeInsets.zero,
+                            title: const Text('Inseln & Überseegebiete einbeziehen'),
+                            value: _includeTerritories,
+                            onChanged: (v) => setState(() => _includeTerritories = v),
+                          ),
+                          const SizedBox(height: 10),
+                          SizedBox(
+                            width: double.infinity,
+                            child: FilledButton.icon(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: AtlasColors.emerald,
+                                foregroundColor: AtlasColors.navy,
+                                padding: const EdgeInsets.symmetric(vertical: 15),
+                                textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                              ),
+                              onPressed: () => _launchQuiz(
+                                QuizConfig(
+                                  continents: _continents,
+                                  categories: _categories,
+                                  maxDifficulty: _maxDifficulty,
+                                  includeTerritories: _includeTerritories,
+                                  questionCount: _questionCount,
+                                ),
+                                _continents.length == 1 ? '${_continents.first}-Quiz' : 'Freies Quiz',
+                              ),
+                              icon: const Icon(Icons.rocket_launch_rounded),
+                              label: Text('Quiz starten ($poolCount Länder im Pool)'),
+                            ),
+                          ),
+                        ],
+                      ),
                     ),
                   ],
+                ),
+              );
+            }
+
+            Widget _modeCard(String title, String sub, IconData icon, Color accent, VoidCallback onTap) {
+              return Container(
+                width: 158,
+                margin: const EdgeInsets.only(right: 10),
+                child: AtlasCard(
+                  padding: const EdgeInsets.all(14),
+                  onTap: onTap,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Container(
+                        padding: const EdgeInsets.all(7),
+                        decoration: BoxDecoration(
+                          color: accent.withAlpha(38),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Icon(icon, color: accent, size: 20),
+                      ),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(title, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                          Text(sub, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               );
             }
@@ -1281,6 +2306,8 @@ jobs:
           class _QuizPlayScreenState extends State<QuizPlayScreen> {
             int _idx = 0;
             int _score = 0;
+            int _streak = 0;
+            int _bestStreak = 0;
             int? _selectedOption;
             String? _tappedWrongIso3;
             String? _tappedWrongName;
@@ -1288,40 +2315,49 @@ jobs:
             final List<QuizQuestion> _wrongQuestions = [];
             final Stopwatch _sw = Stopwatch()..start();
 
-            void _handleMcAnswer(int optionIndex) async {
+            void _recordResult(QuizQuestion q, bool correct) async {
+              if (correct) {
+                HapticFeedback.lightImpact();
+                SoundService.instance.correct();
+                _score++;
+                _streak++;
+                if (_streak > _bestStreak) _bestStreak = _streak;
+              } else {
+                HapticFeedback.heavyImpact();
+                SoundService.instance.wrong();
+                _streak = 0;
+                _wrongQuestions.add(q);
+              }
+              await DbHelper.instance.recordAnswer(q.target.iso3, q.category, correct);
+            }
+
+            void _handleMcAnswer(int optionIndex) {
               if (_answered) return;
               final q = widget.questions[_idx];
               final correct = optionIndex == q.correctIndex;
               setState(() {
                 _selectedOption = optionIndex;
                 _answered = true;
-                if (correct) {
-                  _score++;
-                } else {
-                  _wrongQuestions.add(q);
-                }
               });
-              await DbHelper.instance.recordAnswer(q.target.iso3, q.category, correct);
+              _recordResult(q, correct);
             }
 
-            void _handleMapTap(Region tapped) async {
+            void _handleMapTap(Region tapped) {
               if (_answered) return;
               final q = widget.questions[_idx];
               final correct = tapped.iso3 == q.target.iso3;
               setState(() {
                 _answered = true;
-                if (correct) {
-                  _score++;
-                } else {
+                if (!correct) {
                   _tappedWrongIso3 = tapped.iso3;
                   _tappedWrongName = tapped.nameDe;
-                  _wrongQuestions.add(q);
                 }
               });
-              await DbHelper.instance.recordAnswer(q.target.iso3, q.category, correct);
+              _recordResult(q, correct);
             }
 
             void _next() async {
+              SoundService.instance.click();
               if (_idx + 1 < widget.questions.length) {
                 setState(() {
                   _idx++;
@@ -1332,6 +2368,7 @@ jobs:
                 });
               } else {
                 _sw.stop();
+                SoundService.instance.complete();
                 await DbHelper.instance.saveHighscore(
                   label: widget.modeLabel,
                   score: _score,
@@ -1339,250 +2376,554 @@ jobs:
                   durationSec: _sw.elapsed.inSeconds,
                 );
                 if (!mounted) return;
-                showDialog(
-                  context: context,
-                  barrierDismissible: false,
-                  builder: (_) => AlertDialog(
-                    title: const Text('Runde beendet'),
-                    content: Text('Ergebnis: $_score / ${widget.questions.length} richtig\n'
-                        'Zeit: ${_sw.elapsed.inSeconds} Sek.'),
-                    actions: [
-                      if (_wrongQuestions.isNotEmpty)
-                        TextButton(
-                          onPressed: () {
-                            Navigator.pop(context);
-                            Navigator.pushReplacement(
-                              context,
-                              MaterialPageRoute(
-                                builder: (_) => QuizPlayScreen(
-                                  allRegions: widget.allRegions,
-                                  questions: List.of(_wrongQuestions),
-                                  modeLabel: 'Sofort-Wiederholung',
-                                ),
-                              ),
-                            );
-                          },
-                          child: Text('${_wrongQuestions.length} Fehler jetzt üben'),
-                        ),
-                      FilledButton(
-                        onPressed: () {
-                          Navigator.pop(context);
-                          Navigator.pop(context);
-                        },
-                        child: const Text('Fertig'),
-                      ),
-                    ],
+                Navigator.of(context).pushReplacement(MaterialPageRoute(
+                  builder: (_) => QuizResultScreen(
+                    allRegions: widget.allRegions,
+                    score: _score,
+                    total: widget.questions.length,
+                    durationSec: _sw.elapsed.inSeconds,
+                    bestStreak: _bestStreak,
+                    wrongQuestions: List.of(_wrongQuestions),
+                    modeLabel: widget.modeLabel,
                   ),
-                );
+                ));
               }
             }
 
             @override
             Widget build(BuildContext context) {
               final q = widget.questions[_idx];
+              final progress = (_idx + (_answered ? 1 : 0)) / widget.questions.length;
+              const letters = ['A', 'B', 'C', 'D'];
+
               return Scaffold(
                 appBar: AppBar(
-                  title: Text('Frage ${_idx + 1} / ${widget.questions.length}'),
+                  title: Text('Frage ${_idx + 1} / ${widget.questions.length}',
+                      style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 17)),
                   actions: [
-                    Center(child: Padding(padding: const EdgeInsets.only(right: 16), child: Text('Punkte: $_score'))),
+                    if (_streak >= 2)
+                      Container(
+                        margin: const EdgeInsets.only(right: 8),
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(
+                          color: AtlasColors.gold.withAlpha(40),
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Row(
+                          children: [
+                            const Icon(Icons.local_fire_department_rounded, color: AtlasColors.gold, size: 16),
+                            const SizedBox(width: 3),
+                            Text('$_streak', style: const TextStyle(color: AtlasColors.gold, fontWeight: FontWeight.bold)),
+                          ],
+                        ),
+                      ),
+                    Container(
+                      margin: const EdgeInsets.only(right: 14),
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                      decoration: BoxDecoration(
+                        color: AtlasColors.emerald.withAlpha(40),
+                        borderRadius: BorderRadius.circular(20),
+                      ),
+                      child: Text('$_score Pkt',
+                          style: const TextStyle(color: AtlasColors.emerald, fontWeight: FontWeight.bold)),
+                    ),
                   ],
                 ),
-                body: Padding(
-                  padding: const EdgeInsets.all(16),
+                body: AtlasBackdrop(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Text(q.category.label.toUpperCase(),
-                          style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.bold)),
-                      const SizedBox(height: 6),
-                      Text(q.prompt, style: Theme.of(context).textTheme.titleLarge),
-                      const SizedBox(height: 12),
+                      LinearProgressIndicator(
+                        value: progress,
+                        minHeight: 4,
+                        backgroundColor: AtlasColors.cardBorder,
+                        color: AtlasColors.emerald,
+                      ),
+                      Expanded(
+                        child: Padding(
+                          padding: const EdgeInsets.all(16),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(
+                                children: [
+                                  Icon(q.category.icon, size: 16, color: AtlasColors.emerald),
+                                  const SizedBox(width: 6),
+                                  Text(
+                                    q.category.label.toUpperCase(),
+                                    style: const TextStyle(
+                                      color: AtlasColors.emerald,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.bold,
+                                      letterSpacing: 1.0,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(q.prompt,
+                                  style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, height: 1.25)),
+                              const SizedBox(height: 14),
 
-                      if (q.isInteractiveMap) ...[
-                        if (_answered && _tappedWrongName != null)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 8),
-                            child: Text('Angetippt: $_tappedWrongName (Grün = ${q.target.nameDe})',
-                                style: const TextStyle(color: Colors.amber)),
-                          ),
-                        Expanded(
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(12),
-                            child: InteractiveWorldMap(
-                              regions: widget.allRegions,
-                              highlightedIso3: _answered ? q.target.iso3 : null,
-                              wrongIso3: _tappedWrongIso3,
-                              onRegionTap: _handleMapTap,
-                            ),
-                          ),
-                        ),
-                      ] else
-                        Expanded(
-                          child: SingleChildScrollView(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                if (q.category == QuizCategory.flag && q.target.flagAsset != null)
-                                  SizedBox(
-                                    height: 150,
-                                    child: Image.asset(
-                                      q.target.flagAsset!,
-                                      fit: BoxFit.contain,
-                                      errorBuilder: (_, __, ___) => const Icon(Icons.flag, size: 64),
-                                    ),
-                                  ),
-                                if (q.category == QuizCategory.coatOfArms && q.target.coatAsset != null)
-                                  SizedBox(
-                                    height: 150,
-                                    child: Image.asset(
-                                      q.target.coatAsset!,
-                                      fit: BoxFit.contain,
-                                      errorBuilder: (_, __, ___) => const Icon(Icons.shield, size: 64),
-                                    ),
-                                  ),
-                                if (q.category == QuizCategory.outline)
-                                  CountryOutlineWidget(region: q.target),
-                                const SizedBox(height: 20),
-                                ...List.generate(q.options.length, (i) {
-                                  Color? bg;
-                                  if (_answered) {
-                                    if (i == q.correctIndex) bg = Colors.green.shade700;
-                                    if (i == _selectedOption && i != q.correctIndex) bg = Colors.red.shade700;
-                                  }
-                                  return Padding(
-                                    padding: const EdgeInsets.only(bottom: 10),
-                                    child: ElevatedButton(
-                                      style: ElevatedButton.styleFrom(
-                                        backgroundColor: bg,
-                                        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
+                              if (q.isInteractiveMap) ...[
+                                if (_answered)
+                                  Container(
+                                    margin: const EdgeInsets.only(bottom: 10),
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                                    decoration: BoxDecoration(
+                                      color: (_tappedWrongName == null ? AtlasColors.emerald : AtlasColors.coral)
+                                          .withAlpha(40),
+                                      borderRadius: BorderRadius.circular(12),
+                                      border: Border.all(
+                                        color: _tappedWrongName == null ? AtlasColors.emerald : AtlasColors.coral,
                                       ),
-                                      onPressed: () => _handleMcAnswer(i),
-                                      child: Text(q.options[i], style: const TextStyle(fontSize: 16)),
                                     ),
-                                  );
-                                }),
+                                    child: Text(
+                                      _tappedWrongName == null
+                                          ? 'Volltreffer! ${q.target.nameDe} richtig gefunden.'
+                                          : 'Angetippt: $_tappedWrongName  •  Grün: ${q.target.nameDe}',
+                                      style: const TextStyle(fontWeight: FontWeight.w600),
+                                    ),
+                                  ),
+                                Expanded(
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(18),
+                                    child: InteractiveWorldMap(
+                                      regions: widget.allRegions,
+                                      highlightedIso3: _answered ? q.target.iso3 : null,
+                                      wrongIso3: _tappedWrongIso3,
+                                      onRegionTap: _handleMapTap,
+                                    ),
+                                  ),
+                                ),
+                              ] else
+                                Expanded(
+                                  child: SingleChildScrollView(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                                      children: [
+                                        if (q.category == QuizCategory.flag && q.target.flagAsset != null)
+                                          _mediaStage(Image.asset(
+                                            q.target.flagAsset!,
+                                            fit: BoxFit.contain,
+                                            errorBuilder: (_, __, ___) => const Icon(Icons.flag, size: 64),
+                                          )),
+                                        if (q.category == QuizCategory.coatOfArms && q.target.coatAsset != null)
+                                          _mediaStage(Image.asset(
+                                            q.target.coatAsset!,
+                                            fit: BoxFit.contain,
+                                            errorBuilder: (_, __, ___) => const Icon(Icons.shield, size: 64),
+                                          )),
+                                        if (q.category == QuizCategory.outline)
+                                          CountryOutlineWidget(region: q.target, height: 210),
+                                        const SizedBox(height: 18),
+                                        ...List.generate(q.options.length, (i) {
+                                          Color? bg;
+                                          Color? border;
+                                          IconData? trailing;
+                                          if (_answered) {
+                                            if (i == q.correctIndex) {
+                                              bg = AtlasColors.emerald.withAlpha(45);
+                                              border = AtlasColors.emerald;
+                                              trailing = Icons.check_circle_rounded;
+                                            } else if (i == _selectedOption) {
+                                              bg = AtlasColors.coral.withAlpha(45);
+                                              border = AtlasColors.coral;
+                                              trailing = Icons.cancel_rounded;
+                                            }
+                                          }
+                                          return Padding(
+                                            padding: const EdgeInsets.only(bottom: 10),
+                                            child: AtlasCard(
+                                              color: bg,
+                                              borderColor: border,
+                                              padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 14),
+                                              onTap: () => _handleMcAnswer(i),
+                                              child: Row(
+                                                children: [
+                                                  Container(
+                                                    width: 30,
+                                                    height: 30,
+                                                    alignment: Alignment.center,
+                                                    decoration: BoxDecoration(
+                                                      color: (border ?? AtlasColors.emerald).withAlpha(35),
+                                                      shape: BoxShape.circle,
+                                                    ),
+                                                    child: Text(
+                                                      letters[i],
+                                                      style: TextStyle(
+                                                        fontWeight: FontWeight.bold,
+                                                        color: border ?? AtlasColors.emerald,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 12),
+                                                  Expanded(
+                                                    child: Text(
+                                                      q.options[i],
+                                                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                                                    ),
+                                                  ),
+                                                  if (trailing != null)
+                                                    Icon(trailing, color: border, size: 22),
+                                                ],
+                                              ),
+                                            ),
+                                          );
+                                        }),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+
+                              if (_answered) ...[
+                                const SizedBox(height: 12),
+                                FilledButton.icon(
+                                  style: FilledButton.styleFrom(
+                                    backgroundColor: AtlasColors.emerald,
+                                    foregroundColor: AtlasColors.navy,
+                                    padding: const EdgeInsets.symmetric(vertical: 14),
+                                    textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                                  ),
+                                  onPressed: _next,
+                                  icon: Icon(_idx + 1 < widget.questions.length
+                                      ? Icons.arrow_forward_rounded
+                                      : Icons.emoji_events_rounded),
+                                  label: Text(_idx + 1 < widget.questions.length ? 'Weiter' : 'Ergebnis ansehen'),
+                                ),
                               ],
-                            ),
+                            ],
                           ),
                         ),
-
-                      if (_answered) ...[
-                        const SizedBox(height: 12),
-                        FilledButton(
-                          onPressed: _next,
-                          child: Text(_idx + 1 < widget.questions.length ? 'Weiter' : 'Ergebnis anzeigen'),
-                        ),
-                      ],
+                      ),
                     ],
                   ),
                 ),
               );
             }
+
+            Widget _mediaStage(Widget child) {
+              return Container(
+                height: 185,
+                padding: const EdgeInsets.all(18),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFE6EEF6),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: AtlasColors.cardBorder, width: 1.5),
+                ),
+                child: Center(child: child),
+              );
+            }
+          }
+
+          class QuizResultScreen extends StatelessWidget {
+            final List<Region> allRegions;
+            final int score;
+            final int total;
+            final int durationSec;
+            final int bestStreak;
+            final List<QuizQuestion> wrongQuestions;
+            final String modeLabel;
+
+            const QuizResultScreen({
+              super.key,
+              required this.allRegions,
+              required this.score,
+              required this.total,
+              required this.durationSec,
+              required this.bestStreak,
+              required this.wrongQuestions,
+              required this.modeLabel,
+            });
+
+            @override
+            Widget build(BuildContext context) {
+              final pct = total == 0 ? 0.0 : score / total;
+              final pctInt = (pct * 100).round();
+              final stars = pct >= 0.9 ? 3 : (pct >= 0.65 ? 2 : (pct >= 0.35 ? 1 : 0));
+              final secPerQ = total == 0 ? 0.0 : durationSec / total;
+
+              return Scaffold(
+                body: AtlasBackdrop(
+                  child: SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            modeLabel.toUpperCase(),
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: AtlasColors.emerald,
+                              fontWeight: FontWeight.bold,
+                              letterSpacing: 1.2,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Text(
+                            pct >= 0.85 ? 'Herausragend!' : (pct >= 0.6 ? 'Stark gemacht!' : 'Weiter üben!'),
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(fontSize: 28, fontWeight: FontWeight.bold),
+                          ),
+                          const SizedBox(height: 16),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: List.generate(
+                              3,
+                              (i) => Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 6),
+                                child: Icon(
+                                  Icons.star_rounded,
+                                  size: 42,
+                                  color: i < stars ? AtlasColors.gold : Colors.grey.withAlpha(90),
+                                ),
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 24),
+                          Center(
+                            child: SizedBox(
+                              width: 150,
+                              height: 150,
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  CircularProgressIndicator(
+                                    value: pct,
+                                    strokeWidth: 12,
+                                    backgroundColor: AtlasColors.cardBorder,
+                                    color: pct >= 0.65 ? AtlasColors.emerald : AtlasColors.gold,
+                                  ),
+                                  Center(
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text('$pctInt %',
+                                            style: const TextStyle(fontSize: 30, fontWeight: FontWeight.bold)),
+                                        Text('$score / $total', style: const TextStyle(color: Colors.grey)),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 28),
+                          AtlasCard(
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceAround,
+                              children: [
+                                _metric('Zeit', '${durationSec}s', Icons.timer_rounded),
+                                _metric('Ø / Frage', '${secPerQ.toStringAsFixed(1)}s', Icons.speed_rounded),
+                                _metric('Beste Serie', '$bestStreak', Icons.local_fire_department_rounded),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(height: 28),
+                          if (wrongQuestions.isNotEmpty) ...[
+                            FilledButton.icon(
+                              style: FilledButton.styleFrom(
+                                backgroundColor: AtlasColors.gold,
+                                foregroundColor: AtlasColors.navy,
+                                padding: const EdgeInsets.symmetric(vertical: 15),
+                                textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                              ),
+                              onPressed: () {
+                                SoundService.instance.click();
+                                Navigator.of(context).pushReplacement(MaterialPageRoute(
+                                  builder: (_) => QuizPlayScreen(
+                                    allRegions: allRegions,
+                                    questions: wrongQuestions,
+                                    modeLabel: 'Sofort-Wiederholung',
+                                  ),
+                                ));
+                              },
+                              icon: const Icon(Icons.replay_rounded),
+                              label: Text('${wrongQuestions.length} Fehler jetzt wiederholen'),
+                            ),
+                            const SizedBox(height: 10),
+                          ],
+                          OutlinedButton(
+                            style: OutlinedButton.styleFrom(
+                              padding: const EdgeInsets.symmetric(vertical: 14),
+                            ),
+                            onPressed: () {
+                              SoundService.instance.click();
+                              Navigator.of(context).pop();
+                            },
+                            child: const Text('Zurück zur Übersicht', style: TextStyle(fontSize: 16)),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }
+
+            Widget _metric(String label, String val, IconData icon) => Column(
+                  children: [
+                    Icon(icon, color: AtlasColors.emerald, size: 22),
+                    const SizedBox(height: 4),
+                    Text(val, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                    Text(label, style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                  ],
+                );
           }
 
           class EncyclopediaTab extends StatefulWidget {
             final List<Region> regions;
-            const EncyclopediaTab({super.key, required this.regions});
+            final VoidCallback onQuizFinished;
+            const EncyclopediaTab({super.key, required this.regions, required this.onQuizFinished});
             @override
             State<EncyclopediaTab> createState() => _EncyclopediaTabState();
           }
 
           class _EncyclopediaTabState extends State<EncyclopediaTab> {
             String _query = '';
+            String _selectedContinent = 'Alle';
+            String _sortBy = 'name';
+
+            static const _continents = [
+              'Alle', 'Europa', 'Asien', 'Afrika', 'Nordamerika', 'Südamerika', 'Ozeanien'
+            ];
 
             @override
             Widget build(BuildContext context) {
               final filtered = widget.regions.where((r) {
+                if (_selectedContinent != 'Alle' && r.continentDe != _selectedContinent) return false;
                 final q = _query.toLowerCase();
                 return r.nameDe.toLowerCase().contains(q) ||
                     (r.capitalDe?.toLowerCase().contains(q) ?? false) ||
                     r.continentDe.toLowerCase().contains(q);
               }).toList();
 
-              return Scaffold(
-                appBar: AppBar(title: Text('Enzyklopädie (${filtered.length})')),
-                body: Column(
+              if (_sortBy == 'pop') {
+                filtered.sort((a, b) => b.population.compareTo(a.population));
+              } else if (_sortBy == 'area') {
+                filtered.sort((a, b) => b.areaKm2.compareTo(a.areaKm2));
+              } else {
+                filtered.sort((a, b) => a.nameDe.compareTo(b.nameDe));
+              }
+
+              return SafeArea(
+                child: Column(
                   children: [
                     Padding(
-                      padding: const EdgeInsets.all(12),
+                      padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              'Länder-Atlas (${filtered.length})',
+                              style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                            ),
+                          ),
+                          PopupMenuButton<String>(
+                            icon: const Icon(Icons.sort_rounded),
+                            tooltip: 'Sortieren',
+                            onSelected: (v) => setState(() => _sortBy = v),
+                            itemBuilder: (_) => const [
+                              PopupMenuItem(value: 'name', child: Text('Name (A–Z)')),
+                              PopupMenuItem(value: 'pop', child: Text('Einwohnerzahl')),
+                              PopupMenuItem(value: 'area', child: Text('Fläche (km²)')),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
                       child: TextField(
-                        decoration: const InputDecoration(
-                          prefixIcon: Icon(Icons.search),
-                          hintText: 'Land, Hauptstadt oder Kontinent suchen...',
-                          border: OutlineInputBorder(),
+                        decoration: InputDecoration(
+                          prefixIcon: const Icon(Icons.search_rounded),
+                          hintText: 'Land oder Hauptstadt suchen...',
+                          filled: true,
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(14),
+                            borderSide: BorderSide.none,
+                          ),
                         ),
                         onChanged: (v) => setState(() => _query = v),
                       ),
                     ),
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      height: 38,
+                      child: ListView(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 16),
+                        children: _continents.map((c) {
+                          final sel = _selectedContinent == c;
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 8),
+                            child: ChoiceChip(
+                              label: Text(c),
+                              selected: sel,
+                              selectedColor: AtlasColors.emerald.withAlpha(55),
+                              onSelected: (_) {
+                                SoundService.instance.click();
+                                setState(() => _selectedContinent = c);
+                              },
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
                     Expanded(
                       child: ListView.builder(
+                        padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
                         itemCount: filtered.length,
                         itemBuilder: (_, i) {
                           final r = filtered[i];
-                          return ListTile(
-                            leading: r.flagAsset != null
-                                ? SizedBox(
-                                    width: 44,
-                                    height: 30,
-                                    child: Image.asset(
-                                      r.flagAsset!,
-                                      fit: BoxFit.contain,
-                                      errorBuilder: (_, __, ___) => const Icon(Icons.flag),
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 10),
+                            child: AtlasCard(
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                              onTap: () async {
+                                SoundService.instance.click();
+                                await Navigator.of(context).push(MaterialPageRoute(
+                                  builder: (_) => RegionDetailScreen(region: r, allRegions: widget.regions),
+                                ));
+                                widget.onQuizFinished();
+                              },
+                              child: Row(
+                                children: [
+                                  Container(
+                                    width: 52,
+                                    height: 36,
+                                    padding: const EdgeInsets.all(2),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFFE6EEF6),
+                                      borderRadius: BorderRadius.circular(8),
                                     ),
-                                  )
-                                : const Icon(Icons.flag),
-                            title: Text(r.nameDe),
-                            subtitle: Text('${r.capitalDe ?? "–"} • ${r.continentDe}'),
-                            onTap: () => showModalBottomSheet(
-                              context: context,
-                              isScrollControlled: true,
-                              builder: (_) => Padding(
-                                padding: const EdgeInsets.all(20),
-                                child: SingleChildScrollView(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Text(r.nameDe, style: Theme.of(context).textTheme.headlineSmall),
-                                      const SizedBox(height: 12),
-                                      Row(
-                                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                                        children: [
-                                          if (r.flagAsset != null)
-                                            SizedBox(
-                                              height: 80,
-                                              width: 120,
-                                              child: Image.asset(
-                                                r.flagAsset!,
-                                                fit: BoxFit.contain,
-                                                errorBuilder: (_, __, ___) => const Icon(Icons.flag, size: 48),
-                                              ),
-                                            ),
-                                          if (r.coatAsset != null)
-                                            SizedBox(
-                                              height: 80,
-                                              width: 80,
-                                              child: Image.asset(
-                                                r.coatAsset!,
-                                                fit: BoxFit.contain,
-                                                errorBuilder: (_, __, ___) => const Icon(Icons.shield, size: 48),
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                      const SizedBox(height: 16),
-                                      Text('Hauptstadt: ${r.capitalDe ?? "Keine"}'),
-                                      Text('Kontinent: ${r.continentDe}'),
-                                      Text('Einwohner: ${formatDeInt(r.population)}'),
-                                      Text('Fläche: ${formatDeInt(r.areaKm2.round())} km²'),
-                                      Text('Sprachen: ${r.languages.join(", ")}'),
-                                      Text('Währung: ${r.currencies.join(", ")}'),
-                                      if (r.religionsDe.isNotEmpty) Text('Religionen: ${r.religionsDe}'),
-                                      const SizedBox(height: 12),
-                                      if (r.polygons != null) CountryOutlineWidget(region: r),
-                                    ],
+                                    child: r.flagAsset != null
+                                        ? Image.asset(
+                                            r.flagAsset!,
+                                            fit: BoxFit.contain,
+                                            errorBuilder: (_, __, ___) => const Icon(Icons.flag, size: 20),
+                                          )
+                                        : const Icon(Icons.flag, size: 20),
                                   ),
-                                ),
+                                  const SizedBox(width: 14),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(r.nameDe,
+                                            style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                                        Text(
+                                          '${r.capitalDe ?? "–"} • ${r.continentDe}',
+                                          style: const TextStyle(fontSize: 12, color: Colors.grey),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const Icon(Icons.chevron_right_rounded, color: Colors.grey),
+                                ],
                               ),
                             ),
                           );
@@ -1595,53 +2936,352 @@ jobs:
             }
           }
 
-          class StatsTab extends StatelessWidget {
-            const StatsTab({super.key});
+          class RegionDetailScreen extends StatefulWidget {
+            final Region region;
+            final List<Region> allRegions;
+            const RegionDetailScreen({super.key, required this.region, required this.allRegions});
+
+            @override
+            State<RegionDetailScreen> createState() => _RegionDetailScreenState();
+          }
+
+          class _RegionDetailScreenState extends State<RegionDetailScreen> {
+            bool _showWorldMap = false;
 
             @override
             Widget build(BuildContext context) {
+              final r = widget.region;
               return Scaffold(
-                appBar: AppBar(title: const Text('Statistik & Highscores')),
-                body: FutureBuilder(
+                appBar: AppBar(title: Text(r.nameDe, style: const TextStyle(fontWeight: FontWeight.bold))),
+                body: AtlasBackdrop(
+                  child: ListView(
+                    padding: const EdgeInsets.all(16),
+                    children: [
+                      Row(
+                        children: [
+                          if (r.flagAsset != null)
+                            Expanded(
+                              flex: 3,
+                              child: Container(
+                                height: 120,
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFE6EEF6),
+                                  borderRadius: BorderRadius.circular(18),
+                                ),
+                                child: Image.asset(r.flagAsset!, fit: BoxFit.contain),
+                              ),
+                            ),
+                          if (r.flagAsset != null && r.coatAsset != null) const SizedBox(width: 12),
+                          if (r.coatAsset != null)
+                            Expanded(
+                              flex: 2,
+                              child: Container(
+                                height: 120,
+                                padding: const EdgeInsets.all(12),
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFE6EEF6),
+                                  borderRadius: BorderRadius.circular(18),
+                                ),
+                                child: Image.asset(r.coatAsset!, fit: BoxFit.contain),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+
+                      GridView.count(
+                        crossAxisCount: 2,
+                        shrinkWrap: true,
+                        physics: const NeverScrollableScrollPhysics(),
+                        childAspectRatio: 2.0,
+                        mainAxisSpacing: 10,
+                        crossAxisSpacing: 10,
+                        children: [
+                          _factTile('Hauptstadt', r.capitalDe ?? 'Keine', Icons.location_city_rounded),
+                          _factTile('Kontinent', r.continentDe, Icons.public_rounded),
+                          _factTile('Einwohner', formatDeInt(r.population), Icons.groups_rounded),
+                          _factTile('Fläche', '${formatDeInt(r.areaKm2.round())} km²', Icons.square_foot_rounded),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+
+                      AtlasCard(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            if (r.currencies.isNotEmpty) ...[
+                              const Text('Währung', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                              Text(r.currencies.join(', '), style: const TextStyle(fontWeight: FontWeight.w600)),
+                              const SizedBox(height: 10),
+                            ],
+                            if (r.languages.isNotEmpty) ...[
+                              const Text('Sprachen', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                              const SizedBox(height: 4),
+                              Wrap(
+                                spacing: 6,
+                                runSpacing: 6,
+                                children: r.languages.map((l) => Chip(label: Text(l))).toList(),
+                              ),
+                              const SizedBox(height: 10),
+                            ],
+                            if (r.religionsDe.isNotEmpty) ...[
+                              const Text('Verbreitete Religionen', style: TextStyle(fontSize: 12, color: Colors.grey)),
+                              Text(r.religionsDe, style: const TextStyle(fontWeight: FontWeight.w600)),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 16),
+
+                      if (r.polygons != null) ...[
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Text(_showWorldMap ? 'Lage auf der Weltkarte' : 'Länder-Umriss',
+                                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+                            SegmentedButton<bool>(
+                              segments: const [
+                                ButtonSegment(value: false, label: Text('Umriss')),
+                                ButtonSegment(value: true, label: Text('Karte')),
+                              ],
+                              selected: {_showWorldMap},
+                              onSelectionChanged: (s) => setState(() => _showWorldMap = s.first),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        if (_showWorldMap)
+                          SizedBox(
+                            height: 230,
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(18),
+                              child: InteractiveWorldMap(
+                                regions: widget.allRegions,
+                                highlightedIso3: r.iso3,
+                              ),
+                            ),
+                          )
+                        else
+                          CountryOutlineWidget(region: r, height: 220),
+                        const SizedBox(height: 18),
+                      ],
+
+                      FilledButton.icon(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: AtlasColors.emerald,
+                          foregroundColor: AtlasColors.navy,
+                          padding: const EdgeInsets.symmetric(vertical: 14),
+                          textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+                        ),
+                        onPressed: () {
+                          SoundService.instance.click();
+                          final qs = QuizEngine(widget.allRegions).generateQuiz(QuizConfig(focusIso3: r.iso3));
+                          if (qs.isEmpty) return;
+                          Navigator.of(context).push(MaterialPageRoute(
+                            builder: (_) => QuizPlayScreen(
+                              allRegions: widget.allRegions,
+                              questions: qs,
+                              modeLabel: 'Training: ${r.nameDe}',
+                            ),
+                          ));
+                        },
+                        icon: const Icon(Icons.school_rounded),
+                        label: Text('${r.nameDe} im Quiz trainieren'),
+                      ),
+                    ],
+                  ),
+                ),
+              );
+            }
+
+            Widget _factTile(String label, String val, IconData icon) => AtlasCard(
+                  padding: const EdgeInsets.all(12),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Row(
+                        children: [
+                          Icon(icon, size: 15, color: AtlasColors.emerald),
+                          const SizedBox(width: 5),
+                          Text(label, style: const TextStyle(fontSize: 11, color: Colors.grey)),
+                        ],
+                      ),
+                      const SizedBox(height: 4),
+                      Text(val,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                    ],
+                  ),
+                );
+          }
+
+          class StatsTab extends StatelessWidget {
+            final List<Region> regions;
+            final VoidCallback onQuizFinished;
+            const StatsTab({super.key, required this.regions, required this.onQuizFinished});
+
+            @override
+            Widget build(BuildContext context) {
+              final byIso = {for (final r in regions) r.iso3: r};
+              return SafeArea(
+                child: FutureBuilder(
                   future: Future.wait([
                     DbHelper.instance.getSummaryStats(),
+                    DbHelper.instance.getCategoryStats(),
+                    DbHelper.instance.getTopWeaknesses(),
                     DbHelper.instance.getHighscores(),
                   ]),
                   builder: (context, snapshot) {
                     if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
                     final summary = snapshot.data![0] as Map<String, dynamic>;
-                    final scores = snapshot.data![1] as List<Map<String, dynamic>>;
+                    final catRows = snapshot.data![1] as List<Map<String, dynamic>>;
+                    final weakRows = snapshot.data![2] as List<Map<String, dynamic>>;
+                    final scores = snapshot.data![3] as List<Map<String, dynamic>>;
+
                     final correct = (summary['total_correct'] as num).toInt();
                     final wrong = (summary['total_wrong'] as num).toInt();
                     final openMistakes = (summary['open_mistakes'] as num).toInt();
                     final total = correct + wrong;
                     final rate = total == 0 ? 0 : ((correct / total) * 100).round();
 
+                    final catMap = {
+                      for (final r in catRows)
+                        r['category'] as String: [
+                          (r['correct_sum'] as num).toInt(),
+                          (r['wrong_sum'] as num).toInt(),
+                        ]
+                    };
+
                     return ListView(
                       padding: const EdgeInsets.all(16),
                       children: [
-                        Card(
-                          child: Padding(
-                            padding: const EdgeInsets.all(16),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceAround,
-                              children: [
-                                _statBox('Trefferquote', '$rate %'),
-                                _statBox('Beantwortet', '$total'),
-                                _statBox('Offene Fehler', '$openMistakes'),
-                              ],
-                            ),
+                        const Text('Statistik & Fortschritt',
+                            style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
+                        const SizedBox(height: 14),
+                        AtlasCard(
+                          child: Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceAround,
+                            children: [
+                              _statBox('Trefferquote', '$rate %', AtlasColors.emerald),
+                              _statBox('Beantwortet', '$total', const Color(0xFF38BDF8)),
+                              _statBox('Offene Fehler', '$openMistakes', AtlasColors.gold),
+                            ],
                           ),
                         ),
-                        const SizedBox(height: 20),
-                        const Text('Top Highscores', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
-                        const SizedBox(height: 8),
-                        if (scores.isEmpty) const Text('Noch keine abgeschlossenen Runden.'),
-                        ...scores.map((s) => ListTile(
-                              leading: const Icon(Icons.emoji_events),
-                              title: Text('${s['score']} / ${s['total']} Punkte (${s['label']})'),
-                              subtitle: Text('Dauer: ${s['duration_sec']} Sek.'),
-                            )),
+                        const SizedBox(height: 22),
+
+                        const Text('Kategorie-Mastery', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                        const SizedBox(height: 10),
+                        AtlasCard(
+                          child: Column(
+                            children: QuizCategory.values.map((cat) {
+                              final vals = catMap[cat.name] ?? [0, 0];
+                              final c = vals[0];
+                              final t = vals[0] + vals[1];
+                              final p = t == 0 ? 0.0 : c / t;
+                              return Padding(
+                                padding: const EdgeInsets.only(bottom: 10),
+                                child: Column(
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Icon(cat.icon, size: 16, color: AtlasColors.emerald),
+                                        const SizedBox(width: 8),
+                                        Expanded(child: Text(cat.label, style: const TextStyle(fontSize: 13))),
+                                        Text(t == 0 ? '–' : '${(p * 100).round()} % ($c/$t)',
+                                            style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 4),
+                                    ClipRRect(
+                                      borderRadius: BorderRadius.circular(6),
+                                      child: LinearProgressIndicator(
+                                        value: p,
+                                        minHeight: 6,
+                                        backgroundColor: AtlasColors.cardBorder,
+                                        color: p >= 0.75 ? AtlasColors.emerald : AtlasColors.gold,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                        ),
+
+                        if (weakRows.isNotEmpty) ...[
+                          const SizedBox(height: 22),
+                          const Text('Schwachstellen', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                          const SizedBox(height: 10),
+                          ...weakRows.map((w) {
+                            final r = byIso[w['iso3']];
+                            final cat = QuizCategory.byNameOrNull(w['category'] as String?);
+                            if (r == null || cat == null) return const SizedBox.shrink();
+                            return Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: AtlasCard(
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                onTap: () async {
+                                  SoundService.instance.click();
+                                  await Navigator.of(context).push(MaterialPageRoute(
+                                    builder: (_) => RegionDetailScreen(region: r, allRegions: regions),
+                                  ));
+                                  onQuizFinished();
+                                },
+                                child: Row(
+                                  children: [
+                                    Icon(cat.icon, color: AtlasColors.coral, size: 20),
+                                    const SizedBox(width: 12),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment: CrossAxisAlignment.start,
+                                        children: [
+                                          Text(r.nameDe, style: const TextStyle(fontWeight: FontWeight.bold)),
+                                          Text('${cat.label} • ${w['wrong_count']}× falsch',
+                                              style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                                        ],
+                                      ),
+                                    ),
+                                    const Icon(Icons.chevron_right_rounded, color: Colors.grey),
+                                  ],
+                                ),
+                              ),
+                            );
+                          }),
+                        ],
+
+                        const SizedBox(height: 22),
+                        const Text('Top Highscores', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                        const SizedBox(height: 10),
+                        if (scores.isEmpty)
+                          const AtlasCard(child: Text('Noch keine abgeschlossenen Runden.'))
+                        else
+                          ...scores.take(15).map((s) => Padding(
+                                padding: const EdgeInsets.only(bottom: 8),
+                                child: AtlasCard(
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                                  child: Row(
+                                    children: [
+                                      const Icon(Icons.emoji_events_rounded, color: AtlasColors.gold),
+                                      const SizedBox(width: 12),
+                                      Expanded(
+                                        child: Column(
+                                          crossAxisAlignment: CrossAxisAlignment.start,
+                                          children: [
+                                            Text('${s['score']} / ${s['total']} Punkte  •  ${s['label']}',
+                                                style: const TextStyle(fontWeight: FontWeight.bold)),
+                                            Text('Dauer: ${s['duration_sec']} Sek.',
+                                                style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                                          ],
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              )),
                       ],
                     );
                   },
@@ -1649,18 +3289,23 @@ jobs:
               );
             }
 
-            Widget _statBox(String label, String val) => Column(
+            Widget _statBox(String label, String val, Color c) => Column(
                   children: [
-                    Text(val, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
-                    Text(label, style: const TextStyle(fontSize: 12)),
+                    Text(val, style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: c)),
+                    const SizedBox(height: 2),
+                    Text(label, style: const TextStyle(fontSize: 12, color: Colors.grey)),
                   ],
                 );
           }
           EOF
 
+      - name: Eigene Assets, App-Icon, Sounds & Schriftart einbinden
+        run: |
+          pip install requests pillow
+          python3 tools/prepare_custom_assets.py
+
       - name: Offline-Datenbank, Flaggen & Wappen generieren
         run: |
-          pip install requests
           python3 tools/build_dataset.py
 
       - name: Release-APK kompilieren
@@ -1680,6 +3325,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           cp build/app/outputs/flutter-apk/app-release.apk WorldGeography.apk
-          gh release create "v1.0.${{ github.run_number }}" WorldGeography.apk \
-            --title "World Geography Privat (Build ${{ github.run_number }})" \
-            --notes "Fertige Offline-APK – direkt herunterladen und installieren."
+          gh release create "v2.0.${{ github.run_number }}" WorldGeography.apk \
+            --title "World Geography Modern Atlas (Build ${{ github.run_number }})" \
+            --notes "v2.0 Modern-Clean Redesign mit eigenen Assets, App-Icon, UI-Sounds und korrigierten Länder-Umrissen."
