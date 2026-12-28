@@ -1,0 +1,1569 @@
+name: Build World Geography APK
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Java & Flutter einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Python einrichten
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Flutter-Android-Grundgerüst erzeugen
+        run: |
+          flutter create --platforms=android --org de.privat.worldgeo --project-name world_geo_clone .
+          rm -rf test
+          sed -i 's/android:label="[^"]*"/android:label="World Geography"/' android/app/src/main/AndroidManifest.xml
+          mkdir -p tools lib assets/flags assets/coats
+          touch assets/flags/.keep assets/coats/.keep
+
+      - name: Projektdateien schreiben
+        run: |
+          cat << 'EOF' > pubspec.yaml
+          name: world_geo_clone
+          description: Offline World Geography Quiz App
+          publish_to: 'none'
+          version: 1.0.0+1
+
+          environment:
+            sdk: '>=3.3.0 <4.0.0'
+
+          dependencies:
+            flutter:
+              sdk: flutter
+            sqflite: ^2.3.3
+            path: ^1.9.0
+            intl: any
+
+          flutter:
+            uses-material-design: true
+            assets:
+              - assets/world_geo.db
+              - assets/flags/
+              - assets/coats/
+          EOF
+
+          cat << 'EOF' > tools/build_dataset.py
+          import json
+          import os
+          import sqlite3
+          import time
+          from concurrent.futures import ThreadPoolExecutor
+          import requests
+
+          ASSETS_DIR = "assets"
+          FLAGS_DIR = os.path.join(ASSETS_DIR, "flags")
+          COATS_DIR = os.path.join(ASSETS_DIR, "coats")
+          DB_PATH = os.path.join(ASSETS_DIR, "world_geo.db")
+          HEADERS = {"User-Agent": "WorldGeoPrivateAppBuilder/1.0"}
+
+          os.makedirs(FLAGS_DIR, exist_ok=True)
+          os.makedirs(COATS_DIR, exist_ok=True)
+
+          CONTINENT_DE = {
+              "Europe": "Europa",
+              "Asia": "Asien",
+              "Africa": "Afrika",
+              "North America": "Nordamerika",
+              "South America": "Südamerika",
+              "Oceania": "Ozeanien",
+              "Antarctica": "Antarktis",
+          }
+
+          def get_json_with_retry(url, params=None, timeout=45, retries=3):
+              last_err = None
+              for attempt in range(retries):
+                  try:
+                      r = requests.get(url, params=params, headers=HEADERS, timeout=timeout)
+                      r.raise_for_status()
+                      return r.json()
+                  except Exception as e:
+                      last_err = e
+                      time.sleep(2 * (attempt + 1))
+              raise last_err
+
+          def fetch_rest_countries():
+              print("Lade Länderdaten...")
+              u1 = "https://restcountries.com/v3.1/all?fields=cca3,cca2,name,translations,capital,continents,subregion,independent,population,area"
+              u2 = "https://restcountries.com/v3.1/all?fields=cca3,languages,currencies,flags,coatOfArms,latlng"
+              r1 = {c["cca3"]: c for c in get_json_with_retry(u1)}
+              r2 = {c["cca3"]: c for c in get_json_with_retry(u2)}
+              merged = []
+              for code, data in r1.items():
+                  data.update(r2.get(code, {}))
+                  merged.append(data)
+              return merged
+
+          def fetch_wikidata_de_extras():
+              print("Lade deutsche Hauptstädte & Religionen...")
+              query = (
+                  'SELECT ?iso3 (SAMPLE(?capLabel) AS ?capital_de) '
+                  '(GROUP_CONCAT(DISTINCT ?relLabel; separator=", ") AS ?religions) WHERE { '
+                  '?country wdt:P298 ?iso3 . '
+                  'OPTIONAL { ?country wdt:P36 ?cap . ?cap rdfs:label ?capLabel . FILTER(LANG(?capLabel) = "de") } '
+                  'OPTIONAL { ?country wdt:P140 ?rel . ?rel rdfs:label ?relLabel . FILTER(LANG(?relLabel) = "de") } '
+                  '} GROUP BY ?iso3'
+              )
+              try:
+                  data = get_json_with_retry(
+                      "https://query.wikidata.org/sparql",
+                      params={"query": query, "format": "json"},
+                      timeout=35,
+                      retries=2,
+                  )
+                  out = {}
+                  for row in data["results"]["bindings"]:
+                      iso3 = row["iso3"]["value"]
+                      out[iso3] = {
+                          "capital_de": row.get("capital_de", {}).get("value"),
+                          "religions_de": row.get("religions", {}).get("value", ""),
+                      }
+                  return out
+              except Exception as e:
+                  print(f"Wikidata optional übersprungen: {e}")
+                  return {}
+
+          def fetch_natural_earth_polygons():
+              print("Lade Natural Earth GeoJSON...")
+              url = "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_admin_0_countries.geojson"
+              geo = get_json_with_retry(url, timeout=60)
+              polys = {}
+              for feat in geo["features"]:
+                  props = feat["properties"]
+                  iso3 = props.get("ISO_A3")
+                  if not iso3 or iso3 == "-99":
+                      iso3 = props.get("ADM0_A3")
+                  geom = feat["geometry"]
+                  if not geom or not iso3:
+                      continue
+                  def round_ring(ring):
+                      return [[round(p[0], 2), round(p[1], 2)] for p in ring]
+                  if geom["type"] == "Polygon":
+                      cleaned = [[round_ring(ring) for ring in geom["coordinates"]]]
+                  elif geom["type"] == "MultiPolygon":
+                      cleaned = [[round_ring(ring) for ring in poly] for poly in geom["coordinates"]]
+                  else:
+                      continue
+                  polys[iso3] = cleaned
+              return polys
+
+          def calc_difficulty(c):
+              pop = c.get("population", 0)
+              area = c.get("area", 0)
+              if not c.get("independent", False):
+                  return 4
+              if pop >= 35_000_000 or area >= 1_500_000:
+                  return 1
+              if pop >= 8_000_000 or area >= 250_000:
+                  return 2
+              if pop >= 1_000_000:
+                  return 3
+              return 4
+
+          def download_png(args):
+              url, dest = args
+              if not url or os.path.exists(dest):
+                  return
+              try:
+                  r = requests.get(url, headers=HEADERS, timeout=20)
+                  if r.status_code != 200 or len(r.content) < 100:
+                      return
+                  if not r.content.startswith(b"\x89PNG"):
+                      return
+                  with open(dest, "wb") as f:
+                      f.write(r.content)
+              except Exception:
+                  pass
+
+          def main():
+              countries = fetch_rest_countries()
+              wiki = fetch_wikidata_de_extras()
+              polys = fetch_natural_earth_polygons()
+
+              downloads = []
+              for c in countries:
+                  code = c["cca3"].lower()
+                  flag_png = c.get("flags", {}).get("png")
+                  coat_png = c.get("coatOfArms", {}).get("png")
+                  if flag_png:
+                      downloads.append((flag_png, os.path.join(FLAGS_DIR, f"{code}.png")))
+                  if coat_png:
+                      downloads.append((coat_png, os.path.join(COATS_DIR, f"{code}.png")))
+
+              print(f"Lade {len(downloads)} Flaggen & Wappen (PNG)...")
+              with ThreadPoolExecutor(max_workers=12) as pool:
+                  list(pool.map(download_png, downloads))
+
+              if os.path.exists(DB_PATH):
+                  os.remove(DB_PATH)
+              conn = sqlite3.connect(DB_PATH)
+              cur = conn.cursor()
+              cur.execute(
+                  "CREATE TABLE regions ("
+                  "iso3 TEXT PRIMARY KEY, "
+                  "iso2 TEXT, "
+                  "name_de TEXT NOT NULL, "
+                  "capital_de TEXT, "
+                  "continent_de TEXT NOT NULL, "
+                  "subregion TEXT, "
+                  "is_independent INTEGER NOT NULL, "
+                  "difficulty INTEGER NOT NULL, "
+                  "population INTEGER NOT NULL, "
+                  "area_km2 REAL NOT NULL, "
+                  "languages_json TEXT, "
+                  "currencies_json TEXT, "
+                  "religions_de TEXT, "
+                  "lat REAL, "
+                  "lng REAL, "
+                  "flag_asset TEXT, "
+                  "coat_asset TEXT, "
+                  "polygons_json TEXT)"
+              )
+
+              inserted = 0
+              for c in countries:
+                  iso3 = c["cca3"]
+                  code = iso3.lower()
+                  name_de = c.get("translations", {}).get("deu", {}).get("common") or c["name"]["common"]
+                  cap_en = (c.get("capital") or [""])[0]
+                  cap_de = (wiki.get(iso3, {}).get("capital_de") or cap_en).strip()
+                  cont_en = (c.get("continents") or ["Other"])[0]
+                  cont_de = CONTINENT_DE.get(cont_en, cont_en)
+                  langs = list((c.get("languages") or {}).values())
+                  currs = [
+                      f"{v.get('name', k)} ({v.get('symbol', '')})".strip()
+                      for k, v in (c.get("currencies") or {}).items()
+                  ]
+                  latlng = c.get("latlng") or [0.0, 0.0]
+
+                  flag_file = f"assets/flags/{code}.png" if os.path.exists(os.path.join(FLAGS_DIR, f"{code}.png")) else None
+                  coat_file = f"assets/coats/{code}.png" if os.path.exists(os.path.join(COATS_DIR, f"{code}.png")) else None
+                  poly_json = json.dumps(polys[iso3]) if iso3 in polys else None
+
+                  cur.execute(
+                      "INSERT INTO regions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                      (
+                          iso3,
+                          c.get("cca2", ""),
+                          name_de,
+                          cap_de if cap_de else None,
+                          cont_de,
+                          c.get("subregion", ""),
+                          1 if c.get("independent") else 0,
+                          calc_difficulty(c),
+                          int(c.get("population", 0)),
+                          float(c.get("area", 0.0)),
+                          json.dumps(langs, ensure_ascii=False),
+                          json.dumps(currs, ensure_ascii=False),
+                          wiki.get(iso3, {}).get("religions_de", ""),
+                          float(latlng[0]),
+                          float(latlng[1]),
+                          flag_file,
+                          coat_file,
+                          poly_json,
+                      ),
+                  )
+                  inserted += 1
+
+              conn.commit()
+              conn.close()
+              print(f"Datenbank erfolgreich erstellt ({inserted} Regionen).")
+
+          if __name__ == "__main__":
+              main()
+          EOF
+
+          cat << 'EOF' > lib/models.dart
+          import 'dart:convert';
+
+          enum QuizCategory {
+            flag('Flaggen'),
+            capital('Hauptstädte'),
+            mapLocate('Weltkarte'),
+            outline('Umrisse'),
+            coatOfArms('Wappen'),
+            population('Einwohnerzahl'),
+            area('Fläche'),
+            currency('Währungen'),
+            language('Sprachen'),
+            religion('Religionen');
+
+            final String label;
+            const QuizCategory(this.label);
+          }
+
+          class Region {
+            final String iso3;
+            final String nameDe;
+            final String? capitalDe;
+            final String continentDe;
+            final bool isIndependent;
+            final int difficulty;
+            final int population;
+            final double areaKm2;
+            final List<String> languages;
+            final List<String> currencies;
+            final String religionsDe;
+            final double lat;
+            final double lng;
+            final String? flagAsset;
+            final String? coatAsset;
+            final List<List<List<List<double>>>>? polygons;
+
+            Region({
+              required this.iso3,
+              required this.nameDe,
+              required this.capitalDe,
+              required this.continentDe,
+              required this.isIndependent,
+              required this.difficulty,
+              required this.population,
+              required this.areaKm2,
+              required this.languages,
+              required this.currencies,
+              required this.religionsDe,
+              required this.lat,
+              required this.lng,
+              required this.flagAsset,
+              required this.coatAsset,
+              required this.polygons,
+            });
+
+            factory Region.fromMap(Map<String, dynamic> m) {
+              List<List<List<List<double>>>>? parsedPolys;
+              if (m['polygons_json'] != null) {
+                final raw = jsonDecode(m['polygons_json'] as String) as List;
+                parsedPolys = raw
+                    .map((poly) => (poly as List)
+                        .map((ring) => (ring as List)
+                            .map((pt) => [(pt[0] as num).toDouble(), (pt[1] as num).toDouble()])
+                            .toList())
+                        .toList())
+                    .toList();
+              }
+              return Region(
+                iso3: m['iso3'] as String,
+                nameDe: m['name_de'] as String,
+                capitalDe: m['capital_de'] as String?,
+                continentDe: m['continent_de'] as String,
+                isIndependent: (m['is_independent'] as num).toInt() == 1,
+                difficulty: (m['difficulty'] as num).toInt(),
+                population: (m['population'] as num).toInt(),
+                areaKm2: (m['area_km2'] as num).toDouble(),
+                languages: List<String>.from(jsonDecode((m['languages_json'] as String?) ?? '[]')),
+                currencies: List<String>.from(jsonDecode((m['currencies_json'] as String?) ?? '[]')),
+                religionsDe: (m['religions_de'] as String?) ?? '',
+                lat: (m['lat'] as num).toDouble(),
+                lng: (m['lng'] as num).toDouble(),
+                flagAsset: m['flag_asset'] as String?,
+                coatAsset: m['coat_asset'] as String?,
+                polygons: parsedPolys,
+              );
+            }
+          }
+
+          class QuizConfig {
+            final Set<String> continents;
+            final Set<QuizCategory> categories;
+            final int maxDifficulty;
+            final bool includeTerritories;
+            final int questionCount;
+            final bool mistakesOnly;
+
+            const QuizConfig({
+              this.continents = const {},
+              this.categories = const {},
+              this.maxDifficulty = 4,
+              this.includeTerritories = true,
+              this.questionCount = 20,
+              this.mistakesOnly = false,
+            });
+          }
+
+          class QuizQuestion {
+            final Region target;
+            final QuizCategory category;
+            final String prompt;
+            final List<String> options;
+            final int correctIndex;
+            final bool isInteractiveMap;
+
+            QuizQuestion({
+              required this.target,
+              required this.category,
+              required this.prompt,
+              required this.options,
+              required this.correctIndex,
+              this.isInteractiveMap = false,
+            });
+          }
+          EOF
+
+          cat << 'EOF' > lib/db_helper.dart
+          import 'dart:io';
+          import 'package:flutter/services.dart';
+          import 'package:path/path.dart';
+          import 'package:sqflite/sqflite.dart';
+          import 'models.dart';
+
+          class DbHelper {
+            static final DbHelper instance = DbHelper._();
+            DbHelper._();
+
+            Database? _geoDb;
+            Database? _userDb;
+            List<Region>? _cachedRegions;
+
+            Future<void> init() async {
+              final dbDir = await getDatabasesPath();
+              await Directory(dbDir).create(recursive: true);
+
+              final geoPath = join(dbDir, 'world_geo.db');
+              final geoFile = File(geoPath);
+              if (!await geoFile.exists() || await geoFile.length() == 0) {
+                final bytes = await rootBundle.load('assets/world_geo.db');
+                await geoFile.writeAsBytes(bytes.buffer.asUint8List(), flush: true);
+              }
+              _geoDb = await openDatabase(geoPath, readOnly: true);
+
+              final userPath = join(dbDir, 'user_stats.db');
+              _userDb = await openDatabase(
+                userPath,
+                version: 1,
+                onCreate: (db, version) async {
+                  await db.execute('''
+                    CREATE TABLE question_stats (
+                      iso3 TEXT NOT NULL,
+                      category TEXT NOT NULL,
+                      correct_count INTEGER DEFAULT 0,
+                      wrong_count INTEGER DEFAULT 0,
+                      due_for_review INTEGER DEFAULT 0,
+                      last_answered INTEGER NOT NULL,
+                      PRIMARY KEY (iso3, category)
+                    )
+                  ''');
+                  await db.execute('''
+                    CREATE TABLE highscores (
+                      id INTEGER PRIMARY KEY AUTOINCREMENT,
+                      label TEXT NOT NULL,
+                      score INTEGER NOT NULL,
+                      total INTEGER NOT NULL,
+                      duration_sec INTEGER NOT NULL,
+                      created_at INTEGER NOT NULL
+                    )
+                  ''');
+                },
+              );
+            }
+
+            Future<List<Region>> getAllRegions() async {
+              if (_cachedRegions != null) return _cachedRegions!;
+              final rows = await _geoDb!.query('regions', orderBy: 'name_de ASC');
+              _cachedRegions = rows.map(Region.fromMap).toList();
+              return _cachedRegions!;
+            }
+
+            Future<void> recordAnswer(String iso3, QuizCategory cat, bool isCorrect) async {
+              final now = DateTime.now().millisecondsSinceEpoch;
+              final existing = await _userDb!.query(
+                'question_stats',
+                where: 'iso3 = ? AND category = ?',
+                whereArgs: [iso3, cat.name],
+              );
+
+              if (existing.isEmpty) {
+                await _userDb!.insert('question_stats', {
+                  'iso3': iso3,
+                  'category': cat.name,
+                  'correct_count': isCorrect ? 1 : 0,
+                  'wrong_count': isCorrect ? 0 : 1,
+                  'due_for_review': isCorrect ? 0 : 1,
+                  'last_answered': now,
+                });
+              } else {
+                final row = existing.first;
+                await _userDb!.update(
+                  'question_stats',
+                  {
+                    'correct_count': (row['correct_count'] as num).toInt() + (isCorrect ? 1 : 0),
+                    'wrong_count': (row['wrong_count'] as num).toInt() + (isCorrect ? 0 : 1),
+                    'due_for_review': isCorrect ? 0 : 1,
+                    'last_answered': now,
+                  },
+                  where: 'iso3 = ? AND category = ?',
+                  whereArgs: [iso3, cat.name],
+                );
+              }
+            }
+
+            Future<List<Map<String, dynamic>>> getDueMistakes() async {
+              return _userDb!.query(
+                'question_stats',
+                where: 'due_for_review = 1',
+                orderBy: 'wrong_count DESC, last_answered ASC',
+              );
+            }
+
+            Future<void> saveHighscore({
+              required String label,
+              required int score,
+              required int total,
+              required int durationSec,
+            }) async {
+              await _userDb!.insert('highscores', {
+                'label': label,
+                'score': score,
+                'total': total,
+                'duration_sec': durationSec,
+                'created_at': DateTime.now().millisecondsSinceEpoch,
+              });
+            }
+
+            Future<List<Map<String, dynamic>>> getHighscores() async {
+              return _userDb!.query('highscores', orderBy: 'score DESC, duration_sec ASC', limit: 30);
+            }
+
+            Future<Map<String, dynamic>> getSummaryStats() async {
+              final res = await _userDb!.rawQuery('''
+                SELECT
+                  COALESCE(SUM(correct_count), 0) AS total_correct,
+                  COALESCE(SUM(wrong_count), 0) AS total_wrong,
+                  COALESCE(SUM(due_for_review), 0) AS open_mistakes
+                FROM question_stats
+              ''');
+              return res.first;
+            }
+          }
+          EOF
+
+          cat << 'EOF' > lib/quiz_engine.dart
+          import 'dart:math';
+          import 'package:intl/intl.dart';
+          import 'models.dart';
+
+          class QuizEngine {
+            final List<Region> allRegions;
+            final Random _rng = Random();
+            final _numFmt = NumberFormat.decimalPattern('de_DE');
+
+            QuizEngine(this.allRegions);
+
+            List<QuizQuestion> generateQuiz(
+              QuizConfig config, {
+              List<Map<String, dynamic>>? dueMistakes,
+            }) {
+              if (config.mistakesOnly && dueMistakes != null && dueMistakes.isNotEmpty) {
+                final byCode = {for (final r in allRegions) r.iso3: r};
+                final questions = <QuizQuestion>[];
+                for (final m in dueMistakes.take(config.questionCount)) {
+                  final region = byCode[m['iso3']];
+                  final cat = QuizCategory.values.firstWhere((c) => c.name == m['category']);
+                  if (region != null) {
+                    final q = _buildQuestion(region, cat, allRegions);
+                    if (q != null) questions.add(q);
+                  }
+                }
+                questions.shuffle(_rng);
+                return questions;
+              }
+
+              final pool = allRegions.where((r) {
+                if (config.continents.isNotEmpty && !config.continents.contains(r.continentDe)) {
+                  return false;
+                }
+                if (r.difficulty > config.maxDifficulty) return false;
+                if (!config.includeTerritories && !r.isIndependent) return false;
+                return true;
+              }).toList();
+
+              if (pool.length < 4) return [];
+
+              final cats = List<QuizCategory>.from(
+                config.categories.isEmpty ? QuizCategory.values : config.categories,
+              )..shuffle(_rng);
+
+              final questions = <QuizQuestion>[];
+              final usedPairs = <String>{};
+              int attempts = 0;
+
+              while (questions.length < config.questionCount && attempts < config.questionCount * 12) {
+                attempts++;
+                final region = pool[_rng.nextInt(pool.length)];
+                final cat = cats[_rng.nextInt(cats.length)];
+                final key = '${region.iso3}_${cat.name}';
+                if (usedPairs.contains(key)) continue;
+
+                final q = _buildQuestion(region, cat, pool);
+                if (q != null) {
+                  usedPairs.add(key);
+                  questions.add(q);
+                }
+              }
+              return questions;
+            }
+
+            QuizQuestion? _buildQuestion(Region target, QuizCategory cat, List<Region> pool) {
+              switch (cat) {
+                case QuizCategory.flag:
+                  if (target.flagAsset == null) return null;
+                  return _mcCountryName(target, cat, 'Zu welchem Land gehört diese Flagge?', pool);
+
+                case QuizCategory.coatOfArms:
+                  if (target.coatAsset == null) return null;
+                  return _mcCountryName(target, cat, 'Zu welchem Land gehört dieses Wappen?', pool);
+
+                case QuizCategory.outline:
+                  if (target.polygons == null || target.polygons!.isEmpty) return null;
+                  return _mcCountryName(target, cat, 'Welches Land ist hier im Umriss zu sehen?', pool);
+
+                case QuizCategory.mapLocate:
+                  if (target.polygons == null || target.polygons!.isEmpty) return null;
+                  return QuizQuestion(
+                    target: target,
+                    category: cat,
+                    prompt: 'Finde auf der Weltkarte: ${target.nameDe}',
+                    options: const [],
+                    correctIndex: 0,
+                    isInteractiveMap: true,
+                  );
+
+                case QuizCategory.capital:
+                  if (target.capitalDe == null || target.capitalDe!.isEmpty) return null;
+                  final distractors = _pickDistractors(
+                    target,
+                    pool.where((r) => r.capitalDe != null && r.capitalDe!.isNotEmpty).toList(),
+                    (r) => r.capitalDe!,
+                  );
+                  if (distractors.length < 3) return null;
+                  return _assembleMc(
+                    target, cat, 'Wie heißt die Hauptstadt von ${target.nameDe}?', target.capitalDe!, distractors,
+                  );
+
+                case QuizCategory.population:
+                  if (target.population <= 0) return null;
+                  final answer = _formatRounded(target.population);
+                  final distractors = _numericDistractors(target.population);
+                  if (distractors.length < 3) return null;
+                  return _assembleMc(
+                    target, cat, 'Wie viele Einwohner hat ${target.nameDe} ungefähr?', answer, distractors,
+                  );
+
+                case QuizCategory.area:
+                  if (target.areaKm2 <= 0) return null;
+                  final areaInt = target.areaKm2.round();
+                  final answer = '${_formatRounded(areaInt)} km²';
+                  final distractors = _numericDistractors(areaInt, suffix: ' km²');
+                  if (distractors.length < 3) return null;
+                  return _assembleMc(
+                    target, cat, 'Wie groß ist die Fläche von ${target.nameDe}?', answer, distractors,
+                  );
+
+                case QuizCategory.currency:
+                  if (target.currencies.isEmpty) return null;
+                  final ans = target.currencies.first;
+                  final distractors = _pickDistractors(
+                    target,
+                    pool.where((r) => r.currencies.isNotEmpty).toList(),
+                    (r) => r.currencies.first,
+                  );
+                  if (distractors.length < 3) return null;
+                  return _assembleMc(target, cat, 'Welche Währung gilt in ${target.nameDe}?', ans, distractors);
+
+                case QuizCategory.language:
+                  if (target.languages.isEmpty) return null;
+                  final ans = target.languages.first;
+                  final distractors = _pickDistractors(
+                    target,
+                    pool.where((r) => r.languages.isNotEmpty).toList(),
+                    (r) => r.languages.first,
+                  );
+                  if (distractors.length < 3) return null;
+                  return _assembleMc(target, cat, 'Welche Sprache wird in ${target.nameDe} gesprochen?', ans, distractors);
+
+                case QuizCategory.religion:
+                  if (target.religionsDe.isEmpty) return null;
+                  final ans = target.religionsDe.split(',').first.trim();
+                  final distractors = _pickDistractors(
+                    target,
+                    pool.where((r) => r.religionsDe.isNotEmpty).toList(),
+                    (r) => r.religionsDe.split(',').first.trim(),
+                  );
+                  if (distractors.length < 3) return null;
+                  return _assembleMc(target, cat, 'Welche Religion ist in ${target.nameDe} verbreitet?', ans, distractors);
+              }
+            }
+
+            QuizQuestion? _mcCountryName(Region target, QuizCategory cat, String prompt, List<Region> pool) {
+              final distractors = _pickDistractors(target, pool, (r) => r.nameDe);
+              if (distractors.length < 3) return null;
+              return _assembleMc(target, cat, prompt, target.nameDe, distractors);
+            }
+
+            List<String> _pickDistractors(
+              Region target,
+              List<Region> pool,
+              String Function(Region) extractor,
+            ) {
+              final correctVal = extractor(target);
+              final sameCont = pool.where((r) => r.continentDe == target.continentDe && r.iso3 != target.iso3).toList()
+                ..shuffle(_rng);
+              final others = pool.where((r) => r.continentDe != target.continentDe).toList()..shuffle(_rng);
+
+              final picked = <String>{};
+              for (final r in [...sameCont, ...others]) {
+                final val = extractor(r);
+                if (val != correctVal && val.isNotEmpty) {
+                  picked.add(val);
+                  if (picked.length == 3) break;
+                }
+              }
+              return picked.toList();
+            }
+
+            List<String> _numericDistractors(int val, {String suffix = ''}) {
+              final factors = [0.22, 0.48, 1.85, 3.3, 5.8, 0.12]..shuffle(_rng);
+              final set = <String>{};
+              final correct = '${_formatRounded(val)}$suffix';
+              for (final f in factors) {
+                final v = max(5, (val * f).round());
+                final s = '${_formatRounded(v)}$suffix';
+                if (s != correct) set.add(s);
+                if (set.length == 3) break;
+              }
+              return set.toList();
+            }
+
+            String _formatRounded(int n) {
+              if (n >= 1000000) return '${(n / 1000000).toStringAsFixed(1).replaceAll('.', ',')} Mio.';
+              if (n >= 10000) return _numFmt.format((n / 1000).round() * 1000);
+              return _numFmt.format(n);
+            }
+
+            QuizQuestion _assembleMc(
+              Region target,
+              QuizCategory cat,
+              String prompt,
+              String correct,
+              List<String> distractors,
+            ) {
+              final opts = [correct, ...distractors.take(3)]..shuffle(_rng);
+              return QuizQuestion(
+                target: target,
+                category: cat,
+                prompt: prompt,
+                options: opts,
+                correctIndex: opts.indexOf(correct),
+              );
+            }
+          }
+          EOF
+
+          cat << 'EOF' > lib/map_widget.dart
+          import 'dart:math';
+          import 'package:flutter/material.dart';
+          import 'models.dart';
+
+          class InteractiveWorldMap extends StatelessWidget {
+            final List<Region> regions;
+            final String? highlightedIso3;
+            final String? wrongIso3;
+            final void Function(Region tapped)? onRegionTap;
+
+            const InteractiveWorldMap({
+              super.key,
+              required this.regions,
+              this.highlightedIso3,
+              this.wrongIso3,
+              this.onRegionTap,
+            });
+
+            @override
+            Widget build(BuildContext context) {
+              return Container(
+                color: const Color(0xFF0E2A47),
+                child: InteractiveViewer(
+                  minScale: 1.0,
+                  maxScale: 18.0,
+                  child: Center(
+                    child: AspectRatio(
+                      aspectRatio: 2.0,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final size = Size(constraints.maxWidth, constraints.maxHeight);
+                          return GestureDetector(
+                            onTapUp: onRegionTap == null
+                                ? null
+                                : (details) {
+                                    final hit = _hitTest(details.localPosition, size);
+                                    if (hit != null) onRegionTap!(hit);
+                                  },
+                            child: CustomPaint(
+                              size: size,
+                              painter: _WorldMapPainter(
+                                regions: regions,
+                                highlightedIso3: highlightedIso3,
+                                wrongIso3: wrongIso3,
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }
+
+            Region? _hitTest(Offset tap, Size size) {
+              final lng = (tap.dx / size.width) * 360.0 - 180.0;
+              final lat = 90.0 - (tap.dy / size.height) * 180.0;
+
+              for (final r in regions) {
+                if (r.polygons == null) continue;
+                for (final poly in r.polygons!) {
+                  if (poly.isNotEmpty && _pointInRing(lng, lat, poly.first)) return r;
+                }
+              }
+
+              Region? nearest;
+              double bestDist = 4.5;
+              for (final r in regions) {
+                final d = sqrt(pow(r.lng - lng, 2) + pow(r.lat - lat, 2));
+                if (d < bestDist) {
+                  bestDist = d;
+                  nearest = r;
+                }
+              }
+              return nearest;
+            }
+
+            bool _pointInRing(double x, double y, List<List<double>> ring) {
+              bool inside = false;
+              for (int i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+                final xi = ring[i][0], yi = ring[i][1];
+                final xj = ring[j][0], yj = ring[j][1];
+                final denom = (yj - yi) == 0 ? 1e-9 : (yj - yi);
+                final intersect = ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / denom + xi);
+                if (intersect) inside = !inside;
+              }
+              return inside;
+            }
+          }
+
+          class _WorldMapPainter extends CustomPainter {
+            final List<Region> regions;
+            final String? highlightedIso3;
+            final String? wrongIso3;
+
+            _WorldMapPainter({required this.regions, this.highlightedIso3, this.wrongIso3});
+
+            @override
+            void paint(Canvas canvas, Size size) {
+              canvas.drawRect(Offset.zero & size, Paint()..color = const Color(0xFF0E2A47));
+
+              final borderPaint = Paint()
+                ..color = const Color(0xFF1F3B57)
+                ..style = PaintingStyle.stroke
+                ..strokeWidth = 0.4;
+
+              for (final r in regions) {
+                if (r.polygons == null) continue;
+                Color fill = const Color(0xFF3A7D5C);
+                if (r.iso3 == highlightedIso3) fill = const Color(0xFF2ECC71);
+                if (r.iso3 == wrongIso3) fill = const Color(0xFFE74C3C);
+
+                final fillPaint = Paint()..color = fill;
+                for (final poly in r.polygons!) {
+                  final path = Path();
+                  for (final ring in poly) {
+                    for (int i = 0; i < ring.length; i++) {
+                      final x = ((ring[i][0] + 180.0) / 360.0) * size.width;
+                      final y = ((90.0 - ring[i][1]) / 180.0) * size.height;
+                      if (i == 0) {
+                        path.moveTo(x, y);
+                      } else {
+                        path.lineTo(x, y);
+                      }
+                    }
+                    path.close();
+                  }
+                  canvas.drawPath(path, fillPaint);
+                  canvas.drawPath(path, borderPaint);
+                }
+              }
+            }
+
+            @override
+            bool shouldRepaint(covariant _WorldMapPainter old) =>
+                old.highlightedIso3 != highlightedIso3 || old.wrongIso3 != wrongIso3;
+          }
+
+          class CountryOutlineWidget extends StatelessWidget {
+            final Region region;
+            const CountryOutlineWidget({super.key, required this.region});
+
+            @override
+            Widget build(BuildContext context) {
+              return CustomPaint(
+                size: const Size(double.infinity, 180),
+                painter: _OutlinePainter(region),
+              );
+            }
+          }
+
+          class _OutlinePainter extends CustomPainter {
+            final Region region;
+            _OutlinePainter(this.region);
+
+            @override
+            void paint(Canvas canvas, Size size) {
+              final polys = region.polygons?.where((p) => p.isNotEmpty && p.first.isNotEmpty).toList();
+              if (polys == null || polys.isEmpty) return;
+
+              final mainPoly = polys.reduce((a, b) => a.first.length >= b.first.length ? a : b);
+
+              double minX = 180, maxX = -180, minY = 90, maxY = -90;
+              for (final pt in mainPoly.first) {
+                minX = min(minX, pt[0]);
+                maxX = max(maxX, pt[0]);
+                minY = min(minY, pt[1]);
+                maxY = max(maxY, pt[1]);
+              }
+
+              final spanX = max(0.01, maxX - minX);
+              final spanY = max(0.01, maxY - minY);
+              const pad = 16.0;
+              final scale = min((size.width - pad * 2) / spanX, (size.height - pad * 2) / spanY);
+              final offsetX = (size.width - spanX * scale) / 2;
+              final offsetY = (size.height - spanY * scale) / 2;
+
+              final path = Path();
+              for (final ring in mainPoly) {
+                for (int i = 0; i < ring.length; i++) {
+                  final x = offsetX + (ring[i][0] - minX) * scale;
+                  final y = offsetY + (maxY - ring[i][1]) * scale;
+                  if (i == 0) {
+                    path.moveTo(x, y);
+                  } else {
+                    path.lineTo(x, y);
+                  }
+                }
+                path.close();
+              }
+
+              canvas.drawPath(path, Paint()..color = const Color(0xFF4CAF50));
+              canvas.drawPath(
+                path,
+                Paint()
+                  ..color = Colors.white70
+                  ..style = PaintingStyle.stroke
+                  ..strokeWidth = 1.5,
+              );
+            }
+
+            @override
+            bool shouldRepaint(covariant _OutlinePainter old) => old.region.iso3 != region.iso3;
+          }
+          EOF
+
+          cat << 'EOF' > lib/main.dart
+          import 'package:flutter/material.dart';
+          import 'package:intl/intl.dart';
+          import 'db_helper.dart';
+          import 'map_widget.dart';
+          import 'models.dart';
+          import 'quiz_engine.dart';
+
+          void main() async {
+            WidgetsFlutterBinding.ensureInitialized();
+            await DbHelper.instance.init();
+            runApp(const WorldGeoApp());
+          }
+
+          class WorldGeoApp extends StatelessWidget {
+            const WorldGeoApp({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return MaterialApp(
+                title: 'World Geography',
+                debugShowCheckedModeBanner: false,
+                theme: ThemeData(
+                  colorSchemeSeed: const Color(0xFF1B7F5C),
+                  brightness: Brightness.dark,
+                  useMaterial3: true,
+                ),
+                home: const MainShell(),
+              );
+            }
+          }
+
+          class MainShell extends StatefulWidget {
+            const MainShell({super.key});
+            @override
+            State<MainShell> createState() => _MainShellState();
+          }
+
+          class _MainShellState extends State<MainShell> {
+            int _tab = 0;
+            List<Region> _regions = [];
+
+            @override
+            void initState() {
+              super.initState();
+              DbHelper.instance.getAllRegions().then((r) => setState(() => _regions = r));
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              if (_regions.isEmpty) {
+                return const Scaffold(body: Center(child: CircularProgressIndicator()));
+              }
+              final pages = [
+                QuizSetupTab(regions: _regions),
+                EncyclopediaTab(regions: _regions),
+                const StatsTab(),
+              ];
+              return Scaffold(
+                body: pages[_tab],
+                bottomNavigationBar: NavigationBar(
+                  selectedIndex: _tab,
+                  onDestinationSelected: (i) => setState(() => _tab = i),
+                  destinations: const [
+                    NavigationDestination(icon: Icon(Icons.public), label: 'Quiz'),
+                    NavigationDestination(icon: Icon(Icons.menu_book), label: 'Enzyklopädie'),
+                    NavigationDestination(icon: Icon(Icons.bar_chart), label: 'Statistik'),
+                  ],
+                ),
+              );
+            }
+          }
+
+          class QuizSetupTab extends StatefulWidget {
+            final List<Region> regions;
+            const QuizSetupTab({super.key, required this.regions});
+            @override
+            State<QuizSetupTab> createState() => _QuizSetupTabState();
+          }
+
+          class _QuizSetupTabState extends State<QuizSetupTab> {
+            final Set<String> _continents = {};
+            final Set<QuizCategory> _categories = {};
+            int _maxDifficulty = 4;
+            int _questionCount = 20;
+            bool _includeTerritories = true;
+
+            static const _allContinents = [
+              'Europa', 'Asien', 'Afrika', 'Nordamerika', 'Südamerika', 'Ozeanien'
+            ];
+
+            void _startQuiz({bool mistakesOnly = false}) async {
+              final engine = QuizEngine(widget.regions);
+              final due = mistakesOnly ? await DbHelper.instance.getDueMistakes() : null;
+              final questions = engine.generateQuiz(
+                QuizConfig(
+                  continents: _continents,
+                  categories: _categories,
+                  maxDifficulty: _maxDifficulty,
+                  includeTerritories: _includeTerritories,
+                  questionCount: _questionCount,
+                  mistakesOnly: mistakesOnly,
+                ),
+                dueMistakes: due,
+              );
+
+              if (!mounted) return;
+              if (questions.isEmpty) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text(mistakesOnly
+                        ? 'Keine offenen Fehler zum Wiederholen.'
+                        : 'Zu wenige Länder für diese Filterkombination.'),
+                  ),
+                );
+                return;
+              }
+
+              Navigator.of(context).push(MaterialPageRoute(
+                builder: (_) => QuizPlayScreen(
+                  allRegions: widget.regions,
+                  questions: questions,
+                  modeLabel: mistakesOnly ? 'Fehler-Training' : 'Freies Quiz',
+                ),
+              ));
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(title: const Text('World Geography')),
+                body: ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    FilledButton.icon(
+                      onPressed: () => _startQuiz(mistakesOnly: false),
+                      icon: const Icon(Icons.play_arrow),
+                      label: Text('Quiz starten ($_questionCount Fragen)'),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton.icon(
+                      onPressed: () => _startQuiz(mistakesOnly: true),
+                      icon: const Icon(Icons.replay),
+                      label: const Text('Fehler-Wiederholung starten'),
+                    ),
+                    const Divider(height: 32),
+                    const Text('Kontinente (leer = Weltweit)', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      children: _allContinents.map((c) => FilterChip(
+                        label: Text(c),
+                        selected: _continents.contains(c),
+                        onSelected: (v) => setState(() => v ? _continents.add(c) : _continents.remove(c)),
+                      )).toList(),
+                    ),
+                    const SizedBox(height: 20),
+                    const Text('Kategorien (leer = Alle)', style: TextStyle(fontWeight: FontWeight.bold)),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      children: QuizCategory.values.map((cat) => FilterChip(
+                        label: Text(cat.label),
+                        selected: _categories.contains(cat),
+                        onSelected: (v) => setState(() => v ? _categories.add(cat) : _categories.remove(cat)),
+                      )).toList(),
+                    ),
+                    const SizedBox(height: 20),
+                    Text('Schwierigkeitsstufe: bis Level $_maxDifficulty',
+                        style: const TextStyle(fontWeight: FontWeight.bold)),
+                    Slider(
+                      value: _maxDifficulty.toDouble(),
+                      min: 1,
+                      max: 4,
+                      divisions: 3,
+                      label: 'Level $_maxDifficulty',
+                      onChanged: (v) => setState(() => _maxDifficulty = v.round()),
+                    ),
+                    Text('Fragenanzahl: $_questionCount', style: const TextStyle(fontWeight: FontWeight.bold)),
+                    Slider(
+                      value: _questionCount.toDouble(),
+                      min: 5,
+                      max: 50,
+                      divisions: 9,
+                      label: '$_questionCount',
+                      onChanged: (v) => setState(() => _questionCount = v.round()),
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Inseln & Überseegebiete einbeziehen'),
+                      value: _includeTerritories,
+                      onChanged: (v) => setState(() => _includeTerritories = v),
+                    ),
+                  ],
+                ),
+              );
+            }
+          }
+
+          class QuizPlayScreen extends StatefulWidget {
+            final List<Region> allRegions;
+            final List<QuizQuestion> questions;
+            final String modeLabel;
+            const QuizPlayScreen({
+              super.key,
+              required this.allRegions,
+              required this.questions,
+              required this.modeLabel,
+            });
+
+            @override
+            State<QuizPlayScreen> createState() => _QuizPlayScreenState();
+          }
+
+          class _QuizPlayScreenState extends State<QuizPlayScreen> {
+            int _idx = 0;
+            int _score = 0;
+            int? _selectedOption;
+            String? _tappedWrongIso3;
+            String? _tappedWrongName;
+            bool _answered = false;
+            final List<QuizQuestion> _wrongQuestions = [];
+            final Stopwatch _sw = Stopwatch()..start();
+
+            void _handleMcAnswer(int optionIndex) async {
+              if (_answered) return;
+              final q = widget.questions[_idx];
+              final correct = optionIndex == q.correctIndex;
+              setState(() {
+                _selectedOption = optionIndex;
+                _answered = true;
+                if (correct) {
+                  _score++;
+                } else {
+                  _wrongQuestions.add(q);
+                }
+              });
+              await DbHelper.instance.recordAnswer(q.target.iso3, q.category, correct);
+            }
+
+            void _handleMapTap(Region tapped) async {
+              if (_answered) return;
+              final q = widget.questions[_idx];
+              final correct = tapped.iso3 == q.target.iso3;
+              setState(() {
+                _answered = true;
+                if (correct) {
+                  _score++;
+                } else {
+                  _tappedWrongIso3 = tapped.iso3;
+                  _tappedWrongName = tapped.nameDe;
+                  _wrongQuestions.add(q);
+                }
+              });
+              await DbHelper.instance.recordAnswer(q.target.iso3, q.category, correct);
+            }
+
+            void _next() async {
+              if (_idx + 1 < widget.questions.length) {
+                setState(() {
+                  _idx++;
+                  _answered = false;
+                  _selectedOption = null;
+                  _tappedWrongIso3 = null;
+                  _tappedWrongName = null;
+                });
+              } else {
+                _sw.stop();
+                await DbHelper.instance.saveHighscore(
+                  label: widget.modeLabel,
+                  score: _score,
+                  total: widget.questions.length,
+                  durationSec: _sw.elapsed.inSeconds,
+                );
+                if (!mounted) return;
+                showDialog(
+                  context: context,
+                  barrierDismissible: false,
+                  builder: (_) => AlertDialog(
+                    title: const Text('Runde beendet'),
+                    content: Text('Ergebnis: $_score / ${widget.questions.length} richtig\n'
+                        'Zeit: ${_sw.elapsed.inSeconds} Sek.'),
+                    actions: [
+                      if (_wrongQuestions.isNotEmpty)
+                        TextButton(
+                          onPressed: () {
+                            Navigator.pop(context);
+                            Navigator.pushReplacement(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => QuizPlayScreen(
+                                  allRegions: widget.allRegions,
+                                  questions: List.of(_wrongQuestions),
+                                  modeLabel: 'Sofort-Wiederholung',
+                                ),
+                              ),
+                            );
+                          },
+                          child: Text('${_wrongQuestions.length} Fehler jetzt üben'),
+                        ),
+                      FilledButton(
+                        onPressed: () {
+                          Navigator.pop(context);
+                          Navigator.pop(context);
+                        },
+                        child: const Text('Fertig'),
+                      ),
+                    ],
+                  ),
+                );
+              }
+            }
+
+            @override
+            Widget build(BuildContext context) {
+              final q = widget.questions[_idx];
+              return Scaffold(
+                appBar: AppBar(
+                  title: Text('Frage ${_idx + 1} / ${widget.questions.length}'),
+                  actions: [
+                    Center(child: Padding(padding: const EdgeInsets.only(right: 16), child: Text('Punkte: $_score'))),
+                  ],
+                ),
+                body: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(q.category.label.toUpperCase(),
+                          style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.bold)),
+                      const SizedBox(height: 6),
+                      Text(q.prompt, style: Theme.of(context).textTheme.titleLarge),
+                      const SizedBox(height: 12),
+
+                      if (q.isInteractiveMap) ...[
+                        if (_answered && _tappedWrongName != null)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Text('Angetippt: $_tappedWrongName (Grün = ${q.target.nameDe})',
+                                style: const TextStyle(color: Colors.amber)),
+                          ),
+                        Expanded(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(12),
+                            child: InteractiveWorldMap(
+                              regions: widget.allRegions,
+                              highlightedIso3: _answered ? q.target.iso3 : null,
+                              wrongIso3: _tappedWrongIso3,
+                              onRegionTap: _handleMapTap,
+                            ),
+                          ),
+                        ),
+                      ] else
+                        Expanded(
+                          child: SingleChildScrollView(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                if (q.category == QuizCategory.flag && q.target.flagAsset != null)
+                                  SizedBox(height: 150, child: Image.asset(q.target.flagAsset!, fit: BoxFit.contain)),
+                                if (q.category == QuizCategory.coatOfArms && q.target.coatAsset != null)
+                                  SizedBox(height: 150, child: Image.asset(q.target.coatAsset!, fit: BoxFit.contain)),
+                                if (q.category == QuizCategory.outline)
+                                  CountryOutlineWidget(region: q.target),
+                                const SizedBox(height: 20),
+                                ...List.generate(q.options.length, (i) {
+                                  Color? bg;
+                                  if (_answered) {
+                                    if (i == q.correctIndex) bg = Colors.green.shade700;
+                                    if (i == _selectedOption && i != q.correctIndex) bg = Colors.red.shade700;
+                                  }
+                                  return Padding(
+                                    padding: const EdgeInsets.only(bottom: 10),
+                                    child: ElevatedButton(
+                                      style: ElevatedButton.styleFrom(
+                                        backgroundColor: bg,
+                                        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 16),
+                                      ),
+                                      onPressed: () => _handleMcAnswer(i),
+                                      child: Text(q.options[i], style: const TextStyle(fontSize: 16)),
+                                    ),
+                                  );
+                                }),
+                              ],
+                            ),
+                          ),
+                        ),
+
+                      if (_answered) ...[
+                        const SizedBox(height: 12),
+                        FilledButton(
+                          onPressed: _next,
+                          child: Text(_idx + 1 < widget.questions.length ? 'Weiter' : 'Ergebnis anzeigen'),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              );
+            }
+          }
+
+          class EncyclopediaTab extends StatefulWidget {
+            final List<Region> regions;
+            const EncyclopediaTab({super.key, required this.regions});
+            @override
+            State<EncyclopediaTab> createState() => _EncyclopediaTabState();
+          }
+
+          class _EncyclopediaTabState extends State<EncyclopediaTab> {
+            String _query = '';
+            final _numFmt = NumberFormat.decimalPattern('de_DE');
+
+            @override
+            Widget build(BuildContext context) {
+              final filtered = widget.regions.where((r) {
+                final q = _query.toLowerCase();
+                return r.nameDe.toLowerCase().contains(q) ||
+                    (r.capitalDe?.toLowerCase().contains(q) ?? false) ||
+                    r.continentDe.toLowerCase().contains(q);
+              }).toList();
+
+              return Scaffold(
+                appBar: AppBar(title: Text('Enzyklopädie (${filtered.length})')),
+                body: Column(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: TextField(
+                        decoration: const InputDecoration(
+                          prefixIcon: Icon(Icons.search),
+                          hintText: 'Land, Hauptstadt oder Kontinent suchen...',
+                          border: OutlineInputBorder(),
+                        ),
+                        onChanged: (v) => setState(() => _query = v),
+                      ),
+                    ),
+                    Expanded(
+                      child: ListView.builder(
+                        itemCount: filtered.length,
+                        itemBuilder: (_, i) {
+                          final r = filtered[i];
+                          return ListTile(
+                            leading: r.flagAsset != null
+                                ? SizedBox(width: 44, height: 30, child: Image.asset(r.flagAsset!, fit: BoxFit.contain))
+                                : const Icon(Icons.flag),
+                            title: Text(r.nameDe),
+                            subtitle: Text('${r.capitalDe ?? "–"} • ${r.continentDe}'),
+                            onTap: () => showModalBottomSheet(
+                              context: context,
+                              isScrollControlled: true,
+                              builder: (_) => Padding(
+                                padding: const EdgeInsets.all(20),
+                                child: SingleChildScrollView(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(r.nameDe, style: Theme.of(context).textTheme.headlineSmall),
+                                      const SizedBox(height: 12),
+                                      Row(
+                                        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                                        children: [
+                                          if (r.flagAsset != null)
+                                            SizedBox(height: 80, width: 120, child: Image.asset(r.flagAsset!, fit: BoxFit.contain)),
+                                          if (r.coatAsset != null)
+                                            SizedBox(height: 80, width: 80, child: Image.asset(r.coatAsset!, fit: BoxFit.contain)),
+                                        ],
+                                      ),
+                                      const SizedBox(height: 16),
+                                      Text('Hauptstadt: ${r.capitalDe ?? "Keine"}'),
+                                      Text('Kontinent: ${r.continentDe}'),
+                                      Text('Einwohner: ${_numFmt.format(r.population)}'),
+                                      Text('Fläche: ${_numFmt.format(r.areaKm2.round())} km²'),
+                                      Text('Sprachen: ${r.languages.join(", ")}'),
+                                      Text('Währung: ${r.currencies.join(", ")}'),
+                                      if (r.religionsDe.isNotEmpty) Text('Religionen: ${r.religionsDe}'),
+                                      const SizedBox(height: 12),
+                                      if (r.polygons != null) CountryOutlineWidget(region: r),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
+          }
+
+          class StatsTab extends StatelessWidget {
+            const StatsTab({super.key});
+
+            @override
+            Widget build(BuildContext context) {
+              return Scaffold(
+                appBar: AppBar(title: const Text('Statistik & Highscores')),
+                body: FutureBuilder(
+                  future: Future.wait([
+                    DbHelper.instance.getSummaryStats(),
+                    DbHelper.instance.getHighscores(),
+                  ]),
+                  builder: (context, snapshot) {
+                    if (!snapshot.hasData) return const Center(child: CircularProgressIndicator());
+                    final summary = snapshot.data![0] as Map<String, dynamic>;
+                    final scores = snapshot.data![1] as List<Map<String, dynamic>>;
+                    final correct = (summary['total_correct'] as num).toInt();
+                    final wrong = (summary['total_wrong'] as num).toInt();
+                    final openMistakes = (summary['open_mistakes'] as num).toInt();
+                    final total = correct + wrong;
+                    final rate = total == 0 ? 0 : ((correct / total) * 100).round();
+
+                    return ListView(
+                      padding: const EdgeInsets.all(16),
+                      children: [
+                        Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(16),
+                            child: Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceAround,
+                              children: [
+                                _statBox('Trefferquote', '$rate %'),
+                                _statBox('Beantwortet', '$total'),
+                                _statBox('Offene Fehler', '$openMistakes'),
+                              ],
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 20),
+                        const Text('Top Highscores', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+                        const SizedBox(height: 8),
+                        if (scores.isEmpty) const Text('Noch keine abgeschlossenen Runden.'),
+                        ...scores.map((s) => ListTile(
+                              leading: const Icon(Icons.emoji_events),
+                              title: Text('${s['score']} / ${s['total']} Punkte (${s['label']})'),
+                              subtitle: Text('Dauer: ${s['duration_sec']} Sek.'),
+                            )),
+                      ],
+                    );
+                  },
+                ),
+              );
+            }
+
+            Widget _statBox(String label, String val) => Column(
+                  children: [
+                    Text(val, style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold)),
+                    Text(label, style: const TextStyle(fontSize: 12)),
+                  ],
+                );
+          }
+          EOF
+
+      - name: Offline-Datenbank, Flaggen & Wappen generieren
+        run: |
+          pip install requests
+          python3 tools/build_dataset.py
+
+      - name: Release-APK kompilieren
+        run: |
+          flutter pub get
+          flutter build apk --release
+          ls -lh build/app/outputs/flutter-apk/app-release.apk
+
+      - name: APK als Artifact sichern
+        uses: actions/upload-artifact@v4
+        with:
+          name: WorldGeography-APK
+          path: build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Fertige APK direkt als Release bereitstellen
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk WorldGeography.apk
+          gh release create "v1.0.${{ github.run_number }}" WorldGeography.apk \
+            --title "World Geography Privat (Build ${{ github.run_number }})" \
+            --notes "Fertige Offline-APK – direkt herunterladen und installieren."
